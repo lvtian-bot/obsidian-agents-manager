@@ -1175,6 +1175,52 @@ test("同步面板操作后原地刷新保留标签页与滚动位置，并支�
 });
 
 
+test("审阅显示项目工作规范区块末尾的空行并允许移除", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agents-sync-review-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const sync = path.join(root, ".obsidian", "plugins", "agents-manager", "sync");
+    fs.mkdirSync(sync, { recursive: true });
+    const source = path.join(root, "模板.md");
+    const target = path.join(root, "AGENTS.md");
+    const section = "# 工作规范\n共享内容\n";
+    const projectBody = "# 项目专属\n保留项目内容\n";
+    fs.writeFileSync(source, section + "# 模板示例\n");
+    fs.writeFileSync(target, section + projectBody);
+    fs.writeFileSync(path.join(sync, "instruction-projects.json"), JSON.stringify({
+        version: 1, projects: [{ name: "示例项目", type: "code", path: target }],
+    }));
+    const plugin = await loadPlugin({
+        workspace: { getActiveFile: () => null, getLeavesOfType: () => [] },
+        vault: { adapter: { getBasePath: () => root } },
+    }, { fixtureDir: root, notices: [], settings: { codeSource: "模板.md" } });
+    const find = predicate => findElements(plugin.body, predicate);
+    const button = label => {
+        const [item] = find(node => node.tag === "button" && (node.getAttribute("aria-label") || node.textContent) === label);
+        assert.ok(item, label);
+        return item;
+    };
+
+    await plugin.invoke("sync-instructions");
+    await button("建立同步基线").onclick();
+    fs.writeFileSync(target, section + "\n" + projectBody);
+    await button("刷新").onclick();
+    assert.equal(find(node => node.textContent === "目标已修改").length, 1);
+
+    button("审阅合并").onclick();
+    const [emptyLine] = find(node => node.textContent === "（空行）");
+    assert.ok(emptyLine);
+    const [checkbox] = findElements(emptyLine.parent, node => node.type === "checkbox");
+    assert.equal(checkbox.checked, true);
+    checkbox.checked = false;
+    checkbox.onchange();
+    await button("写回模板与项目").onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    button("关闭").onclick();
+    assert.equal(fs.readFileSync(target, "utf8"), section + projectBody);
+    assert.equal(find(node => node.textContent === "已同步").length, 1);
+    await plugin.closeWorkspace();
+});
+
 test("用户级、Work 和 Code 只显示可用操作，差异按钮顺序和推荐规则一致", async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "agents-sync-actions-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
