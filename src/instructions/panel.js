@@ -1010,10 +1010,31 @@ function mountInstructions(plugin, host) {
 
             if (hasDifferences) {
                 const preferMerge = target.action === "initial-review" || target.sourceChangedSinceSync;
+                const isUserTarget = channel.id === "user";
+                const sourceContent = isUserTarget ? "用户指令源笔记的正文" : `「${channel.sourceName}」的工作规范区块`;
+                const targetContent = isUserTarget ? "目标 Harness 的用户级指令文件正文" : "目标项目文件的工作规范区块";
                 buttons = [
-                    { label: "回收\n改动", primary: target.action === "conflict" && !preferMerge, run: recycle, afterSuccess },
-                    { label: "覆盖\n改动", primary: target.action === "sync", run: distribute, afterSuccess },
-                    { label: "审阅\n合并", primary: preferMerge, openMerge, afterMerge }
+                    {
+                        label: "回收",
+                        tooltip: `将${targetContent}写回${sourceContent}。`,
+                        primary: target.action === "conflict" && !preferMerge,
+                        run: recycle,
+                        afterSuccess
+                    },
+                    {
+                        label: "分发",
+                        tooltip: `用${sourceContent}覆盖${targetContent}。`,
+                        primary: target.action === "sync",
+                        run: distribute,
+                        afterSuccess
+                    },
+                    {
+                        label: "审阅",
+                        tooltip: `逐行选择要保留的内容，预览后更新${sourceContent}和${targetContent}。`,
+                        primary: preferMerge,
+                        openMerge,
+                        afterMerge
+                    }
                 ];
             } else if (!fileExists && target.currentHash === null && ["initial-create", "conflict"].includes(target.action)) {
                 buttons.push({ label: "创建目标文件", primary: true, run: distribute, afterSuccess });
@@ -1272,8 +1293,8 @@ function mountInstructions(plugin, host) {
             "line-height:1.4;white-space:pre-wrap;overflow-wrap:anywhere;", card.statusText || card.reason);
         if (card.statusText) status.title = card.reason;
         var buttonRow = el("div",
-            "display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;margin-left:auto;max-width:100%;" +
-            "--interactive-accent:#1765c5;--interactive-accent-hover:#1458ac;--text-on-accent:#fff;");
+            "display:flex;gap:6px 12px;flex-wrap:wrap;justify-content:flex-end;margin-left:auto;max-width:100%;" +
+            "--interactive-accent:#b9d4f6;--interactive-accent-hover:#a8c9f1;--text-on-accent:#454545;");
         var titleBlock = el("div", "flex:1 1 9em;min-width:0;line-height:1.4;");
         titleBlock.appendChild(el("div", "font-weight:600;overflow-wrap:anywhere;", card.title));
         var pathText = el("div",
@@ -1325,11 +1346,7 @@ function mountInstructions(plugin, host) {
             var button = el("button",
                 "font-size:var(--am-font-control);padding:3px 7px;min-height:28px;height:auto;max-width:100%;white-space:normal;",
                 entry.label);
-            if (entry.label.includes("\n")) {
-                button.style.whiteSpace = "pre";
-                button.style.lineHeight = "1.25";
-                button.setAttribute("aria-label", entry.label.replace("\n", ""));
-            }
+            if (entry.tooltip) button.title = entry.tooltip;
             if (entry.primary) {
                 button.className = "mod-cta";
             }
