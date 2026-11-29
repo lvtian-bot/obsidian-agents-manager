@@ -783,10 +783,8 @@ function mountInstructions(plugin, host) {
                 if (config.getLeft() !== config.leftText || config.getRight() !== config.rightText) {
                     throw new Error("两侧内容在打开前发生变化，请重新运行。");
                 }
-                ops = computeLineDiff(
-                    config.leftText.replace(/\n$/, "").split("\n"),
-                    config.rightText.replace(/\n$/, "").split("\n")
-                );
+                // 保留区块末尾空行，与列表使用的区块内容一致。
+                ops = computeLineDiff(config.leftText.split("\n"), config.rightText.split("\n"));
             } catch (error) {
                 showMessage("行级对比失败", error.message || String(error)).then(function () {
                     resolve("error");
