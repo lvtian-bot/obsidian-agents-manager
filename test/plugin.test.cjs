@@ -825,7 +825,7 @@ test("指令命令沿用已有登记和基线，分发保留项目正文并备�
     const [alreadySynced] = findElements(plugin.body, (element) => element.textContent === "已同步");
     assert.equal(alreadySynced.tag, "div");
 
-    const [distribute] = findElements(plugin.body, (element) => element.textContent === "覆盖\n改动");
+    const [distribute] = findElements(plugin.body, (element) => element.textContent === "分发");
     await distribute.onclick();
     assert.equal(notices.at(-1), "已分发到 样例项目");
     const [projectTitle] = findElements(plugin.body, element => element.textContent === "样例项目");
@@ -853,7 +853,7 @@ test("指令命令沿用已有登记和基线，分发保留项目正文并备�
         return item;
     };
     await plugin.invoke("sync-instructions");
-    button("审阅\n合并").onclick();
+    button("审阅").onclick();
     const checkboxes = findElements(plugin.body, node => node.type === "checkbox");
     assert.equal(checkboxes.length, 2);
     for (const box of checkboxes) { box.checked = true; box.onchange(); }
@@ -884,7 +884,7 @@ test("指令命令沿用已有登记和基线，分发保留项目正文并备�
     const sourceBeforeFailure = read(typeSource);
     const targetBeforeFailure = read(target);
     const baselineBeforeFailure = read(typeStatePath);
-    const recover = button("回收\n改动");
+    const recover = button("回收");
     failSourceWrite = true;
     await recover.onclick();
     assert.equal(read(typeSource), sourceBeforeFailure);
@@ -1109,19 +1109,19 @@ test("同步面板操作后原地刷新保留标签页与滚动位置，并支�
     const projectActions = (name, recommended) => {
         const [title] = findElements(plugin.body, element => element.textContent === name);
         const buttons = findElements(title.parent.parent, element => element.tag === "button" && element.textContent !== "×");
-        assert.deepEqual(buttons.map(b => b.textContent), ["回收\n改动", "覆盖\n改动", "审阅\n合并"]);
+        assert.deepEqual(buttons.map(b => b.textContent), ["回收", "分发", "审阅"]);
         assert.deepEqual(buttons.filter(b => b.className === "mod-cta").map(b => b.textContent), [recommended]);
         assert.ok(buttons.every(b => !b.disabled));
         return buttons;
     };
 
     // 1. 回收项目A后，原地刷新，项目B立即可分发。
-    await projectActions("项目A", "回收\n改动")[0].onclick();
+    await projectActions("项目A", "回收")[0].onclick();
     assert.match(notices.at(-1), /已把项目工作规范回收进 Work 类型模板/);
     assertStayedInWorkTab("第二级：Work 类型（1 待处理）");
 
     // 2. 不关闭面板，直接把更新后的模板分发给项目B。
-    const [recycleB, , mergeB] = projectActions("项目B", "覆盖\n改动");
+    const [recycleB, , mergeB] = projectActions("项目B", "分发");
     mergeB.onclick();
     assert.ok(button("写回模板与项目"));
     button("取消").onclick();
@@ -1131,7 +1131,7 @@ test("同步面板操作后原地刷新保留标签页与滚动位置，并支�
     assert.equal(read(targetB), v1 + "\n" + bodyB);
     await button("撤销上次操作").onclick();
     assert.equal(read(workSourcePath), v1FromA + "\n" + templateTail);
-    await projectActions("项目B", "覆盖\n改动")[1].onclick();
+    await projectActions("项目B", "分发")[1].onclick();
     assert.equal(notices.at(-1), "已分发到 项目B");
     assert.equal(read(targetB), v1FromA + "\n" + bodyB);
     assertStayedInWorkTab("第二级：Work 类型");
@@ -1143,8 +1143,8 @@ test("同步面板操作后原地刷新保留标签页与滚动位置，并支�
     write(targetA, v2FromA + "\n" + bodyA);
     await button("刷新").onclick();
     assertStayedInWorkTab("第二级：Work 类型（2 待处理）");
-    const [, , mergeA] = projectActions("项目A", "审阅\n合并");
-    projectActions("项目B", "覆盖\n改动");
+    const [, , mergeA] = projectActions("项目A", "审阅");
+    projectActions("项目B", "分发");
 
     // 4. 行级对比合并项目A写回后，主面板原地刷新且待处理计数准确降至 1。
     mergeA.onclick();
@@ -1211,11 +1211,23 @@ test("用户级、Work 和 Code 只显示可用操作，差异按钮顺序和推
         }
     }
     const refresh = () => findElements(plugin.body, node => node.tag === "button" && node.textContent === "刷新")[0].onclick();
-    const differences = ["回收改动", "覆盖改动", "审阅合并"];
+    const differences = ["回收", "分发", "审阅"];
     checkActions(["创建目标文件"], "创建目标文件");
     for (const target of targets) fs.writeFileSync(target.path, localEdit);
     await refresh();
-    checkActions(differences, "审阅合并");
+    checkActions(differences, "审阅");
+    const tooltipsFor = (source, target) => [
+        `将${target}写回${source}。`,
+        `用${source}覆盖${target}。`,
+        `逐行选择要保留的内容，预览后更新${source}和${target}。`
+    ];
+    const projectContent = "目标项目文件的工作规范区块";
+    assert.deepEqual(actionsOf(targets[0]).map(b => b.title),
+        tooltipsFor("用户指令源笔记的正文", "目标 Harness 的用户级指令文件正文"));
+    assert.deepEqual(actionsOf(projects[0]).map(b => b.title),
+        tooltipsFor("「Work 类型模板」的工作规范区块", projectContent));
+    assert.deepEqual(actionsOf(projects[1]).map(b => b.title),
+        tooltipsFor("「Code 类型模板」的工作规范区块", projectContent));
     for (const target of targets) fs.writeFileSync(target.path, original);
     await refresh();
     checkActions(["建立同步基线"], "建立同步基线");
@@ -1224,13 +1236,13 @@ test("用户级、Work 和 Code 只显示可用操作，差异按钮顺序和推
 
     fs.writeFileSync(sourcePath, sourceEdit);
     await refresh();
-    checkActions(differences, "覆盖改动");
+    checkActions(differences, "分发");
     for (const target of targets) fs.writeFileSync(target.path, localEdit);
     await refresh();
-    checkActions(differences, "审阅合并");
+    checkActions(differences, "审阅");
     fs.writeFileSync(sourcePath, original);
     await refresh();
-    checkActions(differences, "回收改动");
+    checkActions(differences, "回收");
     for (const target of targets) fs.unlinkSync(target.path);
     await refresh();
     checkActions(["创建目标文件"], "创建目标文件");
@@ -2302,11 +2314,11 @@ test("PR 第二轮审查回归：链接改向撤销提示、源设置变更拦�
     await plugin.invoke("sync-instructions");
     const instructionsHost = plugin.body.children[0].children[0].children[1].children[0];
     plugin.plugin.settings.userSource = "B.md";
-    await buttonIn(instructionsHost, "回收\n改动").onclick();
+    await buttonIn(instructionsHost, "回收").onclick();
     assert.equal(read(path.join(vaultRoot, "A.md")), "源 A 内容\n");
     assert.equal(read(path.join(vaultRoot, "B.md")), "源 B 内容\n");
     assert.ok(findElements(instructionsHost, n => n.textContent?.includes("源笔记设置已变化")).length > 0);
-    await buttonIn(instructionsHost, "审阅\n合并").onclick();
+    await buttonIn(instructionsHost, "审阅").onclick();
     assert.ok(findElements(plugin.body, n => n.textContent?.includes("源笔记设置已变化")).length > 0);
     buttonIn(instructionsHost, "关闭").onclick();
 
