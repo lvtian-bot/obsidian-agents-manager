@@ -1295,8 +1295,8 @@ function mountInstructions(plugin, host) {
             "line-height:1.4;white-space:pre-wrap;overflow-wrap:anywhere;", card.statusText || card.reason);
         if (card.statusText) status.title = card.reason;
         var buttonRow = el("div",
-            "display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-left:auto;max-width:100%;" +
-            "--interactive-accent:#1765c5;--interactive-accent-hover:#1458ac;--text-on-accent:#fff;");
+            "display:flex;gap:6px 12px;flex-wrap:wrap;justify-content:flex-end;margin-left:auto;max-width:100%;" +
+            "--interactive-accent:#b9d4f6;--interactive-accent-hover:#a8c9f1;--text-on-accent:#183a61;");
         var titleBlock = el("div", "flex:1 1 9em;min-width:0;line-height:1.4;");
         titleBlock.appendChild(el("div", "font-weight:600;overflow-wrap:anywhere;", card.title));
         var pathText = el("div",
