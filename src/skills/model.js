@@ -95,13 +95,24 @@ function parseSkillSources(raw) {
     return { version: 1, skills: parsed.skills };
 }
 
-function skillSourceChange(stateRoot, sourceKey, source) {
+function skillSourceChange(stateRoot, sourceKey, source, expectedSource) {
     const sourcesPath = sourcesFilePath(stateRoot);
     const beforeSourcesText = readText(sourcesPath);
     const sourcesDoc = parseSkillSources(beforeSourcesText);
-    if (source) sourcesDoc.skills[sourceKey] = source;
-    else if (Object.hasOwn(sourcesDoc.skills, sourceKey)) delete sourcesDoc.skills[sourceKey];
-    else return {};
+    const recorded = sourcesDoc.skills[sourceKey];
+    if (expectedSource && JSON.stringify(recorded) !== JSON.stringify(expectedSource)) {
+        throw new Error("技能来源记录已发生变化，请刷新后重试。");
+    }
+    if (source) {
+        const sameRevision = source.url === recorded?.url && source.commit === recorded?.commit;
+        sourcesDoc.skills[sourceKey] = sameRevision && !Object.hasOwn(source, "baseline") && recorded?.baseline != null
+            ? { ...source, baseline: recorded.baseline }
+            : source;
+    } else if (Object.hasOwn(sourcesDoc.skills, sourceKey)) {
+        delete sourcesDoc.skills[sourceKey];
+    } else {
+        return {};
+    }
     const afterSourcesText = JSON.stringify(sourcesDoc, null, 2) + "\n";
     return { sourcesPath, beforeSourcesText, afterSourcesText };
 }

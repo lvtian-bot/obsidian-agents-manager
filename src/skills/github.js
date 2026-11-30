@@ -1,7 +1,19 @@
-const { parseSkillFrontmatter, skillCreationTarget, skillSourceChange } = require("./model");
+const { createHash } = require("crypto");
+const { posix } = require("path");
+const { parseSkillFrontmatter, readSkillSources, skillCreationTarget, skillSourceChange } = require("./model");
 const { createSkill, snapshotDirectoryFiles } = require("./links");
 
 const EXCLUDED_SEGMENTS = new Set([".git", ".github", ".gitignore", "node_modules"]);
+const PLUGIN_DIRECTORIES = new Set([".agent-plugin", ".claude-plugin", ".codex-plugin", ".cursor-plugin"]);
+const PACKAGING_FILES = new Set(["plugin.json", "marketplace.json", ".mcp.json", "mcp.json", ".app.json", "hooks/hooks.json"]);
+const HARNESS_PATHS = [
+    /(?:^|\/)agents\/openai\.ya?ml(?:\/|$)/,
+    /(?:^|\/)\.claude\/(?:settings(?:\.local)?\.json|agents|commands)(?:\/|$)/,
+    /(?:^|\/)\.codex\/config\.toml(?:\/|$)/,
+    /(?:^|\/)\.cursor\/rules(?:\/|$)/,
+    /(?:^|\/)\.gemini\/settings\.json(?:\/|$)/,
+];
+const OPTIONAL_DOCUMENT = /^(?:readme|changelog|version)(?:\..+)?$/i;
 const RAW_HEADERS = { "User-Agent": "agents-manager-obsidian-plugin" };
 const API_HEADERS = { ...RAW_HEADERS, Accept: "application/vnd.github+json" };
 
@@ -69,7 +81,7 @@ function encodeUriPath(repoPath) {
     return repoPath.split("/").map(encodeURIComponent).join("/");
 }
 
-function classifyRelPath(relPath) {
+function includeUpstreamPath(relPath, legacy) {
     if (typeof relPath !== "string" || !relPath || /[\\:\0-\x1f]/.test(relPath)) {
         throw new Error("上游包含不安全的文件路径：" + relPath);
     }
@@ -78,8 +90,10 @@ function classifyRelPath(relPath) {
         throw new Error("上游包含不安全的文件路径：" + relPath);
     }
     if (segments.some(seg => EXCLUDED_SEGMENTS.has(seg.toLowerCase()))) return false;
-    if (relPath.toLowerCase() === "agents/openai.yaml") return false;
-    return true;
+    const lower = relPath.toLowerCase();
+    if (legacy) return lower !== "agents/openai.yaml";
+    return !segments.some(seg => PLUGIN_DIRECTORIES.has(seg.toLowerCase())) &&
+        !PACKAGING_FILES.has(lower) && !HARNESS_PATHS.some(pattern => pattern.test(lower));
 }
 
 async function fetchCommits(parsed) {
@@ -202,63 +216,47 @@ function createUpdateChecks(app) {
     return { status, fetchLatest, dispose: () => pending.clear() };
 }
 
-async function listEntriesViaContents(parsed, targetSha, dirPath) {
-    const encoded = dirPath ? "/" + encodeUriPath(dirPath) : "";
-    const url = `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/contents${encoded}?ref=${encodeURIComponent(targetSha)}`;
-    const items = await fetchJson(url);
-    const list = Array.isArray(items) ? items : [items];
+async function listTreeEntries(parsed, targetSha, legacy) {
+    const treeUrl = `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/git/trees/`;
+    const fetchTree = async (ref, recursive = false) => {
+        const result = await fetchJson(treeUrl + encodeURIComponent(ref) + (recursive ? "?recursive=1" : ""));
+        if (!Array.isArray(result.tree) || (!recursive && result.truncated)) {
+            throw new Error("无法完整读取 GitHub 技能目录。");
+        }
+        return result;
+    };
+
     const entries = [];
     const prefix = parsed.subpath ? parsed.subpath + "/" : "";
-
-    for (const item of list) {
-        if (item.type === "dir") {
-            const subRel = prefix && item.path.startsWith(prefix) ? item.path.slice(prefix.length) : item.path;
-            if (/[\\:\0-\x1f]/.test(subRel) || subRel.split("/").some(seg => !seg || seg === "." || seg === "..")) {
-                throw new Error("上游包含不安全的文件路径：" + subRel);
-            }
-            if (subRel.split("/").some(seg => EXCLUDED_SEGMENTS.has(seg.toLowerCase()))) continue;
-            entries.push(...await listEntriesViaContents(parsed, targetSha, item.path));
-        } else if (item.type === "symlink") {
-            const rel = prefix ? (item.path.startsWith(prefix) ? item.path.slice(prefix.length) : "") : item.path;
-            if (classifyRelPath(rel)) {
-                throw new Error("上游技能包含不支持的软链接条目（" + rel + "），已取消更新。");
-            }
-        } else if (item.type === "file") {
-            const rel = prefix ? (item.path.startsWith(prefix) ? item.path.slice(prefix.length) : "") : item.path;
-            if (classifyRelPath(rel)) {
-                entries.push({ rel, repoPath: item.path, mode: item.mode || "100644" });
-            }
+    function addFile(item, rel) {
+        if (item.type === "blob" || item.type === "commit") {
+            entries.push({ rel, repoPath: prefix + rel, mode: item.mode, type: item.type });
         }
     }
-    return entries;
-}
 
-async function listTreeEntries(parsed, targetSha) {
-    const treeUrl = `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/git/trees/${encodeURIComponent(targetSha)}?recursive=1`;
-    const treeData = await fetchJson(treeUrl);
-
+    const treeData = await fetchTree(targetSha, true);
     if (treeData.truncated) {
-        const entries = await listEntriesViaContents(parsed, targetSha, parsed.subpath);
-        if (!entries.some(entry => entry.rel === "SKILL.md")) {
-            throw new Error("上游目录中未找到 SKILL.md，已取消更新。");
+        let tree = await fetchTree(targetSha);
+        for (const segment of parsed.subpath.split("/").filter(Boolean)) {
+            const child = tree.tree.find(item => item.path === segment && item.type === "tree");
+            if (!child) throw new Error("未在 GitHub 上游找到指定技能目录。");
+            tree = await fetchTree(child.sha);
         }
-        return entries;
-    }
-
-    const prefix = parsed.subpath ? parsed.subpath + "/" : "";
-    const entries = [];
-    for (const item of treeData.tree || []) {
-        if (item.type !== "blob" && item.type !== "commit") continue;
-        if (prefix && !item.path.startsWith(prefix)) continue;
-        const rel = prefix ? item.path.slice(prefix.length) : item.path;
-        if (!classifyRelPath(rel)) continue;
-        if (item.mode === "120000") {
-            throw new Error("上游技能包含不支持的软链接条目（" + rel + "），已取消更新。");
+        async function walk(items, directory) {
+            for (const item of items) {
+                const rel = directory + item.path;
+                if (!includeUpstreamPath(rel, legacy)) continue;
+                if (item.type === "tree") await walk((await fetchTree(item.sha)).tree, rel + "/");
+                else addFile(item, rel);
+            }
         }
-        if (item.type === "commit" || item.mode === "160000") {
-            throw new Error("上游技能包含不支持的子模块条目（" + rel + "），已取消更新。");
+        await walk(tree.tree, "");
+    } else {
+        for (const item of treeData.tree) {
+            if (item.type === "tree" || !item.path.startsWith(prefix)) continue;
+            const rel = item.path.slice(prefix.length);
+            if (includeUpstreamPath(rel, legacy)) addFile(item, rel);
         }
-        entries.push({ rel, repoPath: item.path, mode: item.mode || "100644" });
     }
 
     if (!entries.some(entry => entry.rel === "SKILL.md")) {
@@ -268,6 +266,14 @@ async function listTreeEntries(parsed, targetSha) {
 }
 
 async function downloadEntries(parsed, targetSha, entries) {
+    for (const entry of entries) {
+        if (entry.mode === "120000") {
+            throw new Error("上游技能包含不支持的软链接条目（" + entry.rel + "），已取消更新。");
+        }
+        if (entry.type === "commit" || entry.mode === "160000") {
+            throw new Error("上游技能包含不支持的子模块条目（" + entry.rel + "），已取消更新。");
+        }
+    }
     const files = [];
     for (const entry of entries) {
         const url = `https://raw.githubusercontent.com/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/${encodeURIComponent(targetSha)}/${encodeUriPath(entry.repoPath)}`;
@@ -278,36 +284,153 @@ async function downloadEntries(parsed, targetSha, entries) {
     return files;
 }
 
-async function downloadGitHubSkill(url, check) {
-    const entries = await listTreeEntries(check.parsed, check.latestCommit);
-    const files = await downloadEntries(check.parsed, check.latestCommit, entries);
-    return { files, parsed: check.parsed, source: {
-        kind: "github",
-        url,
-        commit: check.latestCommit,
-        updatedAt: new Date().toISOString(),
-    } };
+function referencedDocuments(files, candidates) {
+    const knownPaths = new Set(candidates.map(entry => entry.rel));
+    const found = new Set();
+    for (const file of files) {
+        const body = Buffer.from(file.base64, "base64").toString("utf8");
+        if (body.includes("\0") || body.includes("\ufffd")) continue;
+        // Literal paths in text, including Markdown targets and quoted paths with spaces.
+        const tokens = body.matchAll(/"([^"\r\n]+)"|'([^'\r\n]+)'|`([^`\r\n]+)`|[^\s"'`<>()[\]{}:;|=,!?&，。；：！？、]+/g);
+        for (const match of tokens) {
+            let token = (match[1] ?? match[2] ?? match[3] ?? match[0]).split("#")[0].replace(/[.,]+$/, "");
+            try {
+                token = decodeURIComponent(token).replace(/\\+/g, "/");
+            } catch {
+                continue;
+            }
+            if (token.startsWith("/") || token.includes("://") || !OPTIONAL_DOCUMENT.test(posix.basename(token))) continue;
+            const adjacent = posix.join(posix.dirname(file.rel), token);
+            const rel = knownPaths.has(adjacent) ? adjacent : posix.normalize(token);
+            if (knownPaths.has(rel)) found.add(rel);
+        }
+    }
+    return found;
+}
+
+async function downloadSkillFiles(parsed, commit, legacy = false) {
+    const entries = await listTreeEntries(parsed, commit, legacy);
+    if (legacy) return downloadEntries(parsed, commit, entries);
+
+    let optional = entries.filter(entry => OPTIONAL_DOCUMENT.test(posix.basename(entry.rel)));
+    const files = await downloadEntries(parsed, commit, entries.filter(entry => !OPTIONAL_DOCUMENT.test(posix.basename(entry.rel))));
+    let references = files;
+    while (optional.length && references.length) {
+        const required = referencedDocuments(references, optional);
+        references = await downloadEntries(parsed, commit, optional.filter(entry => required.has(entry.rel)));
+        files.push(...references);
+        optional = optional.filter(entry => !required.has(entry.rel));
+    }
+    return files.sort((a, b) => a.rel.localeCompare(b.rel));
+}
+
+function fingerprint(file) {
+    return { hash: createHash("sha256").update(file.base64, "base64").digest("hex"), mode: file.mode };
+}
+
+function upstreamSource(url, commit, files) {
+    return {
+        kind: "github", url, commit, updatedAt: new Date().toISOString(),
+        baseline: Object.fromEntries(files.map(file => [file.rel, fingerprint(file)])),
+    };
+}
+
+async function loadBaseline(source, parsed) {
+    if (source.baseline != null) {
+        if (!Object.hasOwn(source.baseline, "SKILL.md") || Object.values(source.baseline).some(file =>
+            !/^[0-9a-f]{64}$/.test(file?.hash || "") || ![0o644, 0o755].includes(file?.mode))) {
+            throw new Error("技能的上游文件记录无法核对，已暂停更新以保护本地文件。");
+        }
+        return source.baseline;
+    }
+    if (!/^[0-9a-f]{7,40}$/i.test(source.commit || "")) {
+        throw new Error("缺少可核对的上游提交。请在来源设置中填写当前技能复制自的提交，再检查更新。");
+    }
+    try {
+        const files = await downloadSkillFiles(parsed, source.commit, true);
+        return Object.fromEntries(files.map(file => [file.rel, fingerprint(file)]));
+    } catch (error) {
+        throw new Error("无法读取已复制的上游提交，已暂停更新以保护本地文件。\n" + error.message);
+    }
+}
+
+function mergeSkillFiles(beforeFiles, baseline, upstreamFiles, upstreamBaseline) {
+    const local = new Map(beforeFiles.map(file => [file.rel, file]));
+    const upstream = new Map(upstreamFiles.map(file => [file.rel, file]));
+    const conflicts = [];
+    let removedDocuments = [];
+    for (const rel of new Set([...Object.keys(baseline), ...upstream.keys()])) {
+        const previous = Object.hasOwn(baseline, rel) ? baseline[rel] : undefined;
+        const next = Object.hasOwn(upstreamBaseline, rel) ? upstreamBaseline[rel] : undefined;
+        if (previous?.hash === next?.hash && previous?.mode === next?.mode) continue;
+
+        const current = local.get(rel);
+        const disk = current && fingerprint(current);
+        const matches = candidate => disk?.hash === candidate?.hash &&
+            (process.platform === "win32" || disk?.mode === candidate?.mode);
+        if (matches(next)) continue;
+        if (!matches(previous)) {
+            conflicts.push(rel);
+            continue;
+        }
+        if (upstream.has(rel)) {
+            local.set(rel, upstream.get(rel));
+        } else {
+            if (current && OPTIONAL_DOCUMENT.test(posix.basename(rel))) removedDocuments.push(current);
+            local.delete(rel);
+        }
+    }
+    if (conflicts.length) {
+        throw new Error("以下文件的本地改动与上游变更冲突，已暂停本次更新。请核对差异并保留需要的内容后重试。\n" +
+            conflicts.join("\n"));
+    }
+    let references = [...local.values()];
+    while (removedDocuments.length && references.length) {
+        const required = referencedDocuments(references, removedDocuments);
+        references = removedDocuments.filter(file => required.has(file.rel));
+        for (const file of references) local.set(file.rel, file);
+        removedDocuments = removedDocuments.filter(file => !required.has(file.rel));
+    }
+    return [...local.values()].sort((a, b) => a.rel.localeCompare(b.rel));
 }
 
 async function updateGitHubSkill(history, stateRoot, skill, checks) {
-    const check = await checks.fetchLatest(skill.source.url);
-    if (revisionStatus(skill.source.commit, check.latestCommit) === "up-to-date") return null;
-    const { files, source } = await downloadGitHubSkill(skill.source.url, check);
+    const previous = readSkillSources(stateRoot).skills[skill.sourceKey];
+    if (previous?.kind !== "github" || previous.url !== skill.source.url ||
+        (previous.commit || "") !== skill.source.commit) {
+        throw new Error("技能来源记录已发生变化，请刷新后重试。");
+    }
+    const check = await checks.fetchLatest(previous.url);
+    if (revisionStatus(previous.commit, check.latestCommit) === "up-to-date") return null;
+    const files = await downloadSkillFiles(check.parsed, check.latestCommit);
+    const baseline = await loadBaseline(previous, check.parsed);
+    const source = upstreamSource(previous.url, check.latestCommit, files);
+    const beforeEmptyDirs = [];
+    const beforeFiles = snapshotDirectoryFiles(skill.dir, beforeEmptyDirs);
+    const afterFiles = mergeSkillFiles(beforeFiles, baseline, files, source.baseline);
+    if (!afterFiles.some(file => file.rel === "SKILL.md")) {
+        throw new Error("本地技能目录已缺少 SKILL.md，请刷新后重试。");
+    }
     await history.apply({
         type: "github-update",
+        preserveLocalFiles: true,
         label: "更新 " + skill.name + "（" + source.commit.slice(0, 7) + "）",
         skillDir: skill.dir,
-        beforeFiles: snapshotDirectoryFiles(skill.dir),
-        afterFiles: files,
-        ...skillSourceChange(stateRoot, skill.sourceKey, source),
+        sourceKey: skill.sourceKey,
+        beforeEmptyDirs,
+        beforeFiles,
+        afterFiles,
+        ...skillSourceChange(stateRoot, skill.sourceKey, source, previous),
     });
 
-    return { latestCommit: source.commit, fileCount: files.length };
+    return { latestCommit: source.commit };
 }
 
 async function importGitHubSkill(history, stateRoot, scope, url, checks) {
     const check = await checks.fetchLatest(url);
-    const { files, parsed, source } = await downloadGitHubSkill(url, check);
+    const { parsed, latestCommit } = check;
+    const files = await downloadSkillFiles(parsed, latestCommit);
+    const source = upstreamSource(url, latestCommit, files);
     const md = files.find(file => file.rel === "SKILL.md");
     const frontmatter = parseSkillFrontmatter(Buffer.from(md.base64, "base64").toString("utf8"));
     const fallback = parsed.subpath.split("/").at(-1) || parsed.repo;
