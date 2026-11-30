@@ -1,7 +1,8 @@
 const fs = require("fs");
 const path = require("path");
+const { randomUUID } = require("crypto");
 const { readText, replaceText } = require("../instructions/storage");
-const { canonicalPath } = require("./model");
+const { canonicalPath, skillSourceChange } = require("./model");
 
 function linkTypeForPlatform() {
     return process.platform === "win32" ? "junction" : "dir";
@@ -167,11 +168,13 @@ function removeEmptyDirs(dirs) {
     }
 }
 
-function snapshotDirectoryFiles(rootDir) {
+function snapshotDirectoryFiles(rootDir, emptyDirs = []) {
+    assertNoSymlinksForSnapshot(rootDir);
     const files = [];
     if (!fs.existsSync(rootDir)) return files;
     function walk(current, relBase) {
         const entries = fs.readdirSync(current, { withFileTypes: true });
+        if (relBase && !entries.length) emptyDirs.push(relBase);
         for (const entry of entries) {
             const full = path.join(current, entry.name);
             const rel = relBase ? relBase + "/" + entry.name : entry.name;
@@ -180,13 +183,14 @@ function snapshotDirectoryFiles(rootDir) {
             } else if (entry.isFile()) {
                 const item = { rel, base64: fs.readFileSync(full).toString("base64") };
                 if (process.platform !== "win32") {
-                    item.mode = (fs.statSync(full).mode & 0o111) ? 0o755 : 0o644;
+                    item.mode = fs.statSync(full).mode & 0o7777;
                 }
                 files.push(item);
             }
         }
     }
     walk(rootDir, "");
+    emptyDirs.sort();
     files.sort((a, b) => a.rel.localeCompare(b.rel));
     return files;
 }
@@ -197,7 +201,7 @@ function assertNoSymlinksForSnapshot(rootDir) {
     if (rootStat.isSymbolicLink()) {
         throw new Error("技能根目录是软链接，已拒绝更新以免影响链接目标：" + rootDir);
     }
-    if (!rootStat.isDirectory()) return;
+    if (!rootStat.isDirectory()) throw new Error("技能路径不是目录：" + rootDir);
     function walk(current, relBase) {
         for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
             const full = path.join(current, entry.name);
@@ -206,6 +210,7 @@ function assertNoSymlinksForSnapshot(rootDir) {
                 throw new Error("技能目录内包含软链接（" + rel + "），已拒绝写入以免覆盖链接目标。");
             }
             if (entry.isDirectory()) walk(full, rel);
+            else if (!entry.isFile()) throw new Error("技能目录内包含不支持的文件类型：" + rel);
         }
     }
     walk(rootDir, "");
@@ -219,6 +224,10 @@ function resolveSafeChildPath(rootDir, rel) {
     if (segments.some(seg => !seg || seg === "." || seg === "..")) {
         throw new Error("不安全的相对文件路径：" + rel);
     }
+    if (process.platform === "win32" && segments.some(seg =>
+        /[<>"|?*]|[. ]$|^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(seg))) {
+        throw new Error("文件路径不能在 Windows 上安全写入：" + rel);
+    }
     const rootAbs = path.resolve(rootDir);
     const destAbs = path.resolve(rootAbs, ...segments);
     const relative = path.relative(rootAbs, destAbs);
@@ -231,6 +240,7 @@ function resolveSafeChildPath(rootDir, rel) {
 function writeSnapshotFiles(rootDir, files, expectedOldFiles, createdFiles) {
     const resolvedFiles = files.map(item => ({ item, resolved: resolveSafeChildPath(rootDir, item.rel) }));
     const resolvedOld = expectedOldFiles.map(old => ({ old, resolved: resolveSafeChildPath(rootDir, old.rel) }));
+    if (createdFiles) validateSkillLayout(rootDir, files, []);
     assertNoSymlinksForSnapshot(rootDir);
     const nextRels = new Set(files.map(item => item.rel));
     for (const { old, resolved } of resolvedOld) {
@@ -286,6 +296,91 @@ function cleanEmptySubdirs(rootDir) {
         cleanEmptySubdirs(sub);
         if (fs.readdirSync(sub).length === 0) fs.rmdirSync(sub);
     }
+}
+
+function sameFile(left, right) {
+    return left?.base64 === right?.base64 &&
+        (process.platform === "win32" || left?.mode === right?.mode);
+}
+
+function validateSkillLayout(rootDir, files, emptyDirs) {
+    const paths = new Map();
+    function register(rel, directory) {
+        const { parts, destAbs } = resolveSafeChildPath(rootDir, rel);
+        const key = process.platform === "darwin" ? destAbs.toLowerCase().normalize("NFC") : canonicalPath(destAbs);
+        const other = paths.get(key);
+        if (other && (!directory || !other.directory || rel !== other.rel)) {
+            throw new Error("技能文件路径冲突，已停止写入：" + other.rel + "、" + rel);
+        }
+        if (other) return;
+        paths.set(key, { rel, directory });
+        if (parts.length > 1) register(parts.slice(0, -1).join("/"), true);
+    }
+    for (const rel of emptyDirs) register(rel, true);
+    for (const file of files) register(file.rel, false);
+}
+
+function writeSkillChanges(rootDir, before, after, { rollbackLog, keepDirectories = [] } = {}) {
+    const kept = new Set(keepDirectories.map(rel => canonicalPath(resolveSafeChildPath(rootDir, rel).destAbs)));
+    const oldByPath = new Map(before.map(file => [file.rel, file]));
+    const newByPath = new Map(after.map(file => [file.rel, file]));
+    function checkCurrent(dest, expected) {
+        const stat = fs.lstatSync(dest, { throwIfNoEntry: false });
+        if (!stat?.isFile() || !sameFile(expected, { base64: fs.readFileSync(dest).toString("base64"), mode: stat.mode & 0o7777 })) {
+            throw new Error("技能文件已发生变化，请刷新后重试：" + dest);
+        }
+    }
+
+    for (const file of before) {
+        if (newByPath.has(file.rel)) continue;
+        const { parts, destAbs } = resolveSafeChildPath(rootDir, file.rel);
+        checkCurrent(destAbs, file);
+        fs.unlinkSync(destAbs);
+        rollbackLog?.touched.add(file.rel);
+        const parents = parts.slice(0, -1).map((_, index) => path.join(rootDir, ...parts.slice(0, index + 1)));
+        removeEmptyDirs(parents.filter(dir => !kept.has(canonicalPath(dir))));
+    }
+    for (const file of after) {
+        const old = oldByPath.get(file.rel);
+        if (sameFile(old, file)) continue;
+        const { destAbs } = resolveSafeChildPath(rootDir, file.rel);
+        const parent = path.dirname(destAbs);
+        if (rollbackLog) rollbackLog.createdDirs.push(...collectMissingAncestors(parent));
+        fs.mkdirSync(parent, { recursive: true });
+        const bytes = Buffer.from(file.base64, "base64");
+        if (old) {
+            const temp = path.join(parent, ".agents-manager-" + randomUUID() + ".tmp");
+            try {
+                fs.writeFileSync(temp, bytes, { mode: old.mode, flag: "wx" });
+                checkCurrent(destAbs, old);
+                fs.renameSync(temp, destAbs);
+                rollbackLog?.touched.add(file.rel);
+            } finally {
+                if (fs.existsSync(temp)) fs.unlinkSync(temp);
+            }
+        } else {
+            const fd = fs.openSync(destAbs, "wx");
+            rollbackLog?.touched.add(file.rel);
+            try {
+                fs.writeFileSync(fd, bytes);
+            } finally {
+                fs.closeSync(fd);
+            }
+        }
+        if (typeof file.mode === "number") fs.chmodSync(destAbs, file.mode);
+    }
+}
+
+function restoreSkillChanges(op, touchedPaths) {
+    const emptyDirs = [];
+    const current = snapshotDirectoryFiles(op.skillDir, emptyDirs);
+    const before = new Map(op.beforeFiles.map(file => [file.rel, file]));
+    const after = new Map(op.afterFiles.map(file => [file.rel, file]));
+    const touched = touchedPaths ?? new Set([...before.keys(), ...after.keys()].filter(rel => !sameFile(before.get(rel), after.get(rel))));
+    const restored = current.filter(file => !touched.has(file.rel));
+    restored.push(...op.beforeFiles.filter(file => touched.has(file.rel)));
+    validateSkillLayout(op.skillDir, restored, emptyDirs);
+    writeSkillChanges(op.skillDir, current, restored, { keepDirectories: op.beforeEmptyDirs });
 }
 
 function createSkillsHistory(stateRoot) {
@@ -347,6 +442,27 @@ function createSkillsHistory(stateRoot) {
             for (const skill of op.skills) {
                 fs.symlinkSync(skill.targetPath, skill.linkPath, linkType);
             }
+            return;
+        }
+        if (op.type === "github-update" && op.preserveLocalFiles) {
+            const emptyDirs = [];
+            const current = snapshotDirectoryFiles(op.skillDir, emptyDirs);
+            if (current.length !== op.beforeFiles.length ||
+                JSON.stringify(emptyDirs) !== JSON.stringify(op.beforeEmptyDirs) ||
+                current.some((file, index) => file.rel !== op.beforeFiles[index].rel || !sameFile(file, op.beforeFiles[index]))) {
+                throw new Error("技能文件已发生变化，请刷新后重试：" + op.skillDir);
+            }
+            if (readText(op.sourcesPath) !== op.beforeSourcesText) {
+                throw new Error("技能来源记录已发生变化，请刷新后重试。");
+            }
+            validateSkillLayout(op.skillDir, op.afterFiles, emptyDirs);
+            rollbackLog.mutated = true;
+            writeSkillChanges(op.skillDir, current, op.afterFiles, { rollbackLog });
+            if (readText(op.sourcesPath) !== op.beforeSourcesText) {
+                throw new Error("技能来源记录已发生变化，请刷新后重试。");
+            }
+            replaceText(op.sourcesPath, op.afterSourcesText);
+            rollbackLog.wroteSources = true;
             return;
         }
         if (op.type === "github-update" || op.type === "create-skill") {
@@ -466,6 +582,23 @@ function createSkillsHistory(stateRoot) {
             }
             return;
         }
+        if (op.type === "github-update" && op.preserveLocalFiles) {
+            const currentSources = readText(op.sourcesPath);
+            let restoredSources = op.beforeSourcesText;
+            if (op.sourceKey && currentSources !== op.beforeSourcesText && currentSources !== op.afterSourcesText) {
+                const original = JSON.parse(op.beforeSourcesText)?.skills?.[op.sourceKey];
+                const change = skillSourceChange(path.dirname(op.sourcesPath), op.sourceKey, original);
+                restoredSources = change.afterSourcesText ?? currentSources;
+            }
+            restoreSkillChanges(op);
+            if (restoredSources !== currentSources) {
+                if (readText(op.sourcesPath) !== currentSources) {
+                    throw new Error("技能来源记录已发生变化，请重新发起撤销。");
+                }
+                replaceText(op.sourcesPath, restoredSources);
+            }
+            return;
+        }
         if (op.type === "github-update") {
             const currentDisk = snapshotDirectoryFiles(op.skillDir);
             writeSnapshotFiles(op.skillDir, op.beforeFiles, currentDisk);
@@ -515,7 +648,7 @@ function createSkillsHistory(stateRoot) {
             const normalizeFiles = list => list.map(file => ({
                 rel: file.rel,
                 base64: file.base64,
-                ...(process.platform !== "win32" && typeof file.mode === "number" ? { exec: Boolean(file.mode & 0o111) } : {}),
+                ...(process.platform !== "win32" && typeof file.mode === "number" ? { mode: op.preserveLocalFiles ? file.mode : Boolean(file.mode & 0o111) } : {}),
             }));
             const currentDisk = JSON.stringify(normalizeFiles(snapshotDirectoryFiles(op.skillDir)));
             const expectedAfter = JSON.stringify(normalizeFiles(op.afterFiles));
@@ -534,7 +667,7 @@ function createSkillsHistory(stateRoot) {
     async function apply(op) {
         if (fs.existsSync(pendingPath)) throw new Error("上次技能操作尚未完成，请先撤销上次操作。");
         replaceText(pendingPath, JSON.stringify(op));
-        const rollbackLog = { mutated: false, actions: [], createdDirs: [], createdFiles: [], wroteSources: false };
+        const rollbackLog = { mutated: false, actions: [], createdDirs: [], createdFiles: [], wroteSources: false, touched: new Set() };
         try {
             await runForward(op, rollbackLog);
             replaceText(pendingPath, JSON.stringify(op));
@@ -551,6 +684,12 @@ function createSkillsHistory(stateRoot) {
                         afterFiles: op.afterFiles.filter(file => rollbackLog.createdFiles.includes(file.rel)),
                         sourcesPath: rollbackLog.wroteSources ? op.sourcesPath : null,
                     }, true);
+                } else if (op.preserveLocalFiles && rollbackLog.mutated) {
+                    removeEmptyDirs(rollbackLog.createdDirs);
+                    if (rollbackLog.touched.size) restoreSkillChanges(op, rollbackLog.touched);
+                    if (rollbackLog.wroteSources && readText(op.sourcesPath) === op.afterSourcesText) {
+                        replaceText(op.sourcesPath, op.beforeSourcesText);
+                    }
                 } else if (rollbackLog.mutated) {
                     await runRestore(op, true);
                 }
@@ -606,7 +745,16 @@ function createSkillsHistory(stateRoot) {
         let forceConfirm = false;
         const changed = detectExternalEdits(op);
         if (changed.length) {
+            const snapshot = () => {
+                const emptyDirs = [];
+                const files = snapshotDirectoryFiles(op.skillDir, emptyDirs);
+                return JSON.stringify({ files, emptyDirs, sources: readText(op.sourcesPath) });
+            };
+            const beforeConfirm = op.preserveLocalFiles ? snapshot() : null;
             if (!await confirmChanges(changed)) return false;
+            if (op.preserveLocalFiles && snapshot() !== beforeConfirm) {
+                throw new Error("等待确认时技能文件或来源记录再次发生变化，请重新发起撤销。");
+            }
             forceConfirm = true;
         }
         if (!interrupted) {

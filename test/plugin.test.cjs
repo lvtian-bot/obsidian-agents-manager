@@ -13,6 +13,20 @@ function fixtureModelSecrets(endpoint) {
     return new Map([[id, "test-key"]]);
 }
 
+function legacySkillResponse(url, directory, files) {
+    const commit = "1".repeat(40);
+    if (url.includes("/git/trees/" + commit + "?")) {
+        return { ok: true, json: async () => ({
+            tree: Object.keys(files).map(rel => ({ type: "blob", path: directory + "/" + rel, mode: "100644" })),
+        }) };
+    }
+    const rel = url.split("/" + commit + "/" + directory + "/")[1];
+    if (Object.hasOwn(files, rel)) {
+        return { ok: true, arrayBuffer: async () => Buffer.from(files[rel]) };
+    }
+    return null;
+}
+
 class Element {
     constructor(tag) {
         this.tag = tag;
@@ -1730,6 +1744,11 @@ test("技能管理支持工作区切换、检查、自建编辑、逐个分发�
             },
         },
         async fetch(url, req) {
+            const legacy = legacySkillResponse(url, ".agents/skills/gog", {
+                "SKILL.md": "---\nname: gog\ndescription: Google CLI 技能。\n---\n旧版本\n",
+                "stale.txt": "待删除旧文件\n",
+            });
+            if (legacy) return legacy;
             assert.equal(req.headers.Authorization, undefined);
             if (url.includes("/commits?")) {
                 assert.equal(url.includes("sha="), false);
@@ -2209,6 +2228,12 @@ test("PR 审查回归：并发编辑不回滚外部改动、GitHub 更新保留�
             skillProjectTargets: {},
         },
         async fetch(url) {
+            const legacy = legacySkillResponse(url, "gh-skill", {
+                "SKILL.md": "---\nname: gh-skill\ndescription: 旧版\n---\n旧内容\n",
+                "references": "原本是普通文件\n",
+                "nested/item.md": "原本在子目录里\n",
+            });
+            if (legacy) return legacy;
             if (url.includes("/commits?")) {
                 return {
                     ok: true,
@@ -2443,6 +2468,10 @@ test("PR 第三轮审查回归：拒绝反斜杠逃逸路径、GitHub 撤销软�
             skillProjectTargets: {},
         },
         async fetch(url) {
+            const legacy = legacySkillResponse(url, "gh-escape", {
+                "SKILL.md": "---\nname: gh-escape\ndescription: 原版\n---\n原内容\n",
+            });
+            if (legacy) return legacy;
             if (url.includes("/commits?")) {
                 return {
                     ok: true,
@@ -2581,6 +2610,10 @@ test("PR 复审回归：拒绝上游软链接条目并正确解析含斜杠分�
         notices: [],
         settings: { skillUserTargets: {}, skillProjectTargets: {} },
         async fetch(url) {
+            const legacy = legacySkillResponse(url, "skills/demo", {
+                "SKILL.md": "---\nname: slash-skill\ndescription: 原分支版\n---\n旧分支内容\n",
+            });
+            if (legacy) return legacy;
             if (url.includes("/commits?") && url.includes("path=sym-skill")) {
                 return {
                     ok: true,
@@ -2799,6 +2832,10 @@ test("技能管理自动纳入当前 Obsidian 仓库技能，支持去重、分�
             skillProjectTargets: { Claude: ".claude/skills" },
         },
         async fetch(url) {
+            const legacy = legacySkillResponse(url, ".agents/skills/vault-gh", {
+                "SKILL.md": "---\nname: vault-gh\ndescription: 仓库 GitHub 旧版\n---\n旧版\n",
+            });
+            if (legacy) return legacy;
             if (url.includes("/commits?")) {
                 return {
                     ok: true,
