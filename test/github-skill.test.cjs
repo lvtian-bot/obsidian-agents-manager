@@ -299,3 +299,28 @@ test("更新部分写入后遇到外部同名文件时，只回退插件已写�
     assert.equal(f.history.latest().type, "create-skill");
     assert.equal(f.pending(), false);
 });
+
+test("导入和更新保留脚本版本模块及行内命令引用的文档", async t => {
+    const shared = {
+        "SKILL.md": skillMd + '运行 `cat references/README.md`，再运行 `cat "with spaces/CHANGELOG.md"`。\n也可使用 "cat references/VERSION.md"。',
+        "references/README.md": "行内命令使用的说明",
+        "with spaces/CHANGELOG.md": "行内命令使用的变更记录",
+        "references/VERSION.md": "引号中的命令使用的版本说明",
+        "scripts/run.py": "from version import VERSION\nprint(VERSION)\n",
+        "README.zh-CN.md": "未引用的通用说明",
+    };
+    const f = fixture(t, {
+        [oldCommit]: inDirectory({ ...shared, "scripts/version.py": "VERSION = 1\n" }),
+        [newCommit]: inDirectory({ ...shared, "scripts/version.py": "VERSION = 2\n" }),
+    });
+    await f.import();
+    assert.equal(f.read("scripts/version.py"), "VERSION = 1\n");
+    assert.equal(f.read("references/README.md"), shared["references/README.md"]);
+    assert.equal(f.read("with spaces/CHANGELOG.md"), shared["with spaces/CHANGELOG.md"]);
+    assert.equal(f.read("references/VERSION.md"), shared["references/VERSION.md"]);
+    assert.equal(fs.existsSync(path.join(f.dir, "README.zh-CN.md")), false);
+
+    await f.update(newCommit);
+    assert.equal(f.read("scripts/version.py"), "VERSION = 2\n");
+    assert.equal(f.read("references/README.md"), shared["references/README.md"]);
+});

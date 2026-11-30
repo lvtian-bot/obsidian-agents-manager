@@ -13,7 +13,8 @@ const HARNESS_PATHS = [
     /(?:^|\/)\.cursor\/rules(?:\/|$)/,
     /(?:^|\/)\.gemini\/settings\.json(?:\/|$)/,
 ];
-const OPTIONAL_DOCUMENT = /^(?:readme|changelog|version)(?:\..+)?$/i;
+const OPTIONAL_DOCUMENT = /^(?:readme|changelog|version)(?:(?:\.[\w-]+)*\.(?:md|markdown|mdx|rst|txt|adoc|asciidoc|textile|org|html?|pdf))?$/i;
+const REFERENCE_TOKEN = /"([^"\r\n]+)"|'([^'\r\n]+)'|`([^`\r\n]+)`|[^\s"'`<>()[\]{}:;|=,!?&，。；：！？、]+/g;
 const RAW_HEADERS = { "User-Agent": "agents-manager-obsidian-plugin" };
 const API_HEADERS = { ...RAW_HEADERS, Accept: "application/vnd.github+json" };
 
@@ -284,16 +285,27 @@ async function downloadEntries(parsed, targetSha, entries) {
     return files;
 }
 
+function* referenceTokens(body) {
+    for (const match of body.matchAll(REFERENCE_TOKEN)) {
+        const quoted = match[1] ?? match[2] ?? match[3];
+        yield quoted ?? match[0];
+        if (quoted) {
+            for (const part of quoted.matchAll(REFERENCE_TOKEN)) {
+                yield part[1] ?? part[2] ?? part[3] ?? part[0];
+            }
+        }
+    }
+}
+
 function referencedDocuments(files, candidates) {
     const knownPaths = new Set(candidates.map(entry => entry.rel));
     const found = new Set();
     for (const file of files) {
         const body = Buffer.from(file.base64, "base64").toString("utf8");
         if (body.includes("\0") || body.includes("\ufffd")) continue;
-        // Literal paths in text, including Markdown targets and quoted paths with spaces.
-        const tokens = body.matchAll(/"([^"\r\n]+)"|'([^'\r\n]+)'|`([^`\r\n]+)`|[^\s"'`<>()[\]{}:;|=,!?&，。；：！？、]+/g);
-        for (const match of tokens) {
-            let token = (match[1] ?? match[2] ?? match[3] ?? match[0]).split("#")[0].replace(/[.,]+$/, "");
+        // Check both standalone quoted paths and paths inside inline commands.
+        for (const reference of referenceTokens(body)) {
+            let token = reference.split("#")[0].replace(/[.,]+$/, "");
             try {
                 token = decodeURIComponent(token).replace(/\\+/g, "/");
             } catch {
