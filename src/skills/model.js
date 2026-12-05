@@ -104,7 +104,8 @@ function skillSourceChange(stateRoot, sourceKey, source, expectedSource) {
         throw new Error("技能来源记录已发生变化，请刷新后重试。");
     }
     if (source) {
-        const sameRevision = source.url === recorded?.url && source.commit === recorded?.commit;
+        const sameRevision = recorded && source.kind === recorded.kind && source.url === recorded.url &&
+            source.commit === recorded.commit && source.version === recorded.version;
         sourcesDoc.skills[sourceKey] = sameRevision && !Object.hasOwn(source, "baseline") && recorded?.baseline != null
             ? { ...source, baseline: recorded.baseline }
             : source;
@@ -290,9 +291,12 @@ function scanSkillsInDir(sourceRoot, scopeKind, projectRoot, sourcesMap) {
         const issues = validateSkill(skillDir, entry.name, parsed);
         const key = skillSourceKey(scopeKind, projectRoot, entry.name);
         const recorded = sourcesMap[key];
-        const source = recorded && recorded.kind === "github" && recorded.url
-            ? { kind: "github", url: recorded.url, commit: recorded.commit || "", updatedAt: recorded.updatedAt || "" }
-            : { kind: "self" };
+        let source = { kind: "self" };
+        if (recorded?.url && recorded.kind === "github") {
+            source = { kind: "github", url: recorded.url, commit: recorded.commit || "", updatedAt: recorded.updatedAt || "" };
+        } else if (recorded?.url && recorded.kind === "clawhub") {
+            source = { kind: "clawhub", url: recorded.url, version: recorded.version || "", updatedAt: recorded.updatedAt || "" };
+        }
 
         skills.push({
             name: entry.name,

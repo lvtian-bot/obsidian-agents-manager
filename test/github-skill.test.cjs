@@ -134,8 +134,8 @@ test("GitHub 递归目录列表截断时只进入选定子树，不请求仓库�
     assert.ok(f.requests.every(url => !url.includes("discard-tree")));
 });
 
-test("GitHub 更新保留本地定制和删除，清理未经修改的上游旧文件，撤销仅恢复本次更新", async t => {
-    const shared = { "SKILL.md": skillMd, "scripts/custom.sh": "上游脚本", "optional.txt": "可手动删除" };
+test("GitHub 更新恢复上游文件并清理上游已删除文件，撤销恢复更新前的本地状态", async t => {
+    const shared = { "SKILL.md": skillMd, "scripts/custom.sh": "上游脚本", "optional.txt": "上游资源" };
     const f = fixture(t, {
         [oldCommit]: inDirectory({ ...shared, "gone.txt": "上游将删除", "replace.txt": "旧版" }),
         [newCommit]: inDirectory({ ...shared, "replace.txt": "新版", "added.txt": "新版新增", "empty/added.txt": "写入原空目录", ".codex-plugin/plugin.json": "{}" }),
@@ -150,12 +150,13 @@ test("GitHub 更新保留本地定制和删除，清理未经修改的上游旧�
 
     await f.update(newCommit);
     assert.equal(f.source().commit, newCommit);
-    assert.equal(f.read("scripts/custom.sh"), "本地定制");
+    assert.equal(f.read("scripts/custom.sh"), "上游脚本");
     assert.equal(f.read("local.txt"), "本地新增");
     assert.equal(f.read("LICENSE"), "本地留下的许可证");
     assert.equal(f.read("replace.txt"), "新版");
     assert.equal(f.read("added.txt"), "新版新增");
-    for (const rel of ["gone.txt", "optional.txt", ".codex-plugin"]) {
+    assert.equal(f.read("optional.txt"), "上游资源");
+    for (const rel of ["gone.txt", ".codex-plugin"]) {
         assert.equal(fs.existsSync(path.join(f.dir, rel)), false, rel);
     }
     assert.ok(fs.statSync(path.join(f.dir, "empty")).isDirectory());
@@ -177,33 +178,56 @@ test("GitHub 更新保留本地定制和删除，清理未经修改的上游旧�
     assert.equal(fs.existsSync(path.join(f.dir, "optional.txt")), false);
 });
 
-test("双方修改、上游删除本地已改文件和新增路径冲突时，报告相对路径并保留原文件和来源", async t => {
+test("双边修改时直接采用上游文件，目录占用仍停止写入", async t => {
     const f = fixture(t, {
         [oldCommit]: inDirectory({ "SKILL.md": skillMd, "edited.txt": "上游原文", "removed.txt": "上游原文" }),
         [newCommit]: inDirectory({ "SKILL.md": skillMd + "新版", "edited.txt": "上游新版", "extra.txt": "上游新增" }),
         [thirdCommit]: inDirectory({ "SKILL.md": skillMd, "edited.txt": "上游原文", "removed.txt": "上游原文", "empty": "上游文件" }),
     });
     await f.import();
+    f.write("SKILL.md", skillMd + "本地修改");
     f.write("edited.txt", "本地修改");
     f.write("removed.txt", "本地留用");
     f.write("extra.txt", "本地新增");
     const before = fs.readFileSync(f.sourceFile, "utf8");
     const history = f.history.latest();
-    await assert.rejects(f.update(newCommit), /本地改动与上游变更冲突[\s\S]+edited\.txt[\s\S]+removed\.txt[\s\S]+extra\.txt/);
-    assert.equal(f.read("SKILL.md"), skillMd);
-    assert.equal(f.read("edited.txt"), "本地修改");
-    assert.equal(f.read("removed.txt"), "本地留用");
-    assert.equal(f.read("extra.txt"), "本地新增");
-
     fs.mkdirSync(path.join(f.dir, "empty"));
     await assert.rejects(f.update(thirdCommit), /路径冲突.*empty/);
     assert.ok(fs.statSync(path.join(f.dir, "empty")).isDirectory());
+    assert.equal(f.read("SKILL.md"), skillMd + "本地修改");
     assert.equal(fs.readFileSync(f.sourceFile, "utf8"), before);
     assert.deepEqual(f.history.latest(), history);
     assert.equal(f.pending(), false);
+
+    await f.update(newCommit);
+    assert.equal(f.read("SKILL.md"), skillMd + "新版");
+    assert.equal(f.read("edited.txt"), "上游新版");
+    assert.equal(fs.existsSync(path.join(f.dir, "removed.txt")), false);
+    assert.equal(f.read("extra.txt"), "上游新增");
+    assert.equal(f.source().commit, newCommit);
+    assert.equal(await f.history.undo(() => assert.fail("回退更新前的本地文件无需确认")), true);
+    assert.equal(f.read("SKILL.md"), skillMd + "本地修改");
+    assert.equal(f.read("removed.txt"), "本地留用");
+    assert.equal(f.read("extra.txt"), "本地新增");
 });
 
-test("GitHub 更新基准无法读取，或写入前文件与来源发生并发变化时停止", async t => {
+test("旧提交无法读取或未登记时仍可下载新版，保留来源未知的文件", async t => {
+    const f = fixture(t, { [newCommit]: inDirectory({ "SKILL.md": skillMd + "新版" }) });
+    f.write("SKILL.md", skillMd + "本地修改");
+    f.write("local.txt", "来源未知的文件");
+    fs.mkdirSync(f.state);
+    for (const commit of [thirdCommit, ""]) {
+        fs.writeFileSync(f.sourceFile, JSON.stringify({ skills: { [sourceKey]: { kind: "github", url: sourceUrl, commit } } }));
+        await f.update(newCommit);
+        assert.equal(f.read("SKILL.md"), skillMd + "新版");
+        assert.equal(f.read("local.txt"), "来源未知的文件");
+        assert.equal(f.source().commit, newCommit);
+        assert.equal(await f.history.undo(() => assert.fail("撤销无需确认")), true);
+        assert.equal(f.read("SKILL.md"), skillMd + "本地修改");
+    }
+});
+
+test("GitHub 更新和撤销前文件与来源发生并发变化时停止", async t => {
     const f = fixture(t, {
         [oldCommit]: inDirectory({ "SKILL.md": skillMd }),
         [newCommit]: inDirectory({ "SKILL.md": skillMd + "新版" }),
@@ -211,11 +235,6 @@ test("GitHub 更新基准无法读取，或写入前文件与来源发生并发�
     await f.import();
     const stored = f.source();
     const setSource = source => fs.writeFileSync(f.sourceFile, JSON.stringify({ skills: { [sourceKey]: source } }));
-    setSource({ kind: "github", url: sourceUrl, commit: thirdCommit });
-    await assert.rejects(f.update(newCommit), /无法读取已复制的上游提交/);
-    assert.equal(f.read("SKILL.md"), skillMd);
-
-    setSource(stored);
     await assert.rejects(f.update(newCommit, op => {
         f.write("SKILL.md", skillMd + "并发修改");
         return f.history.apply(op);
@@ -270,6 +289,8 @@ test("已有技能用旧提交核对过滤迁移，保留本地来源不明的�
     assert.equal(fs.existsSync(path.join(f.dir, ".codex-plugin")), false);
     assert.deepEqual(Object.keys(f.source().baseline), ["SKILL.md"]);
     assert.ok(f.requests.every(url => !url.endsWith("/" + newCommit + "/LICENSE")));
+    assert.ok(f.requests.some(url => url.includes("/git/trees/" + oldCommit)));
+    assert.ok(f.requests.every(url => !url.includes("raw.githubusercontent.com/example/repo/" + oldCommit)));
 });
 
 test("更新部分写入后遇到外部同名文件时，只回退插件已写入的文件", async t => {

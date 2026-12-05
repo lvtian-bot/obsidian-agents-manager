@@ -1,20 +1,7 @@
-const { createHash } = require("crypto");
 const { posix } = require("path");
-const { parseSkillFrontmatter, readSkillSources, skillCreationTarget, skillSourceChange } = require("./model");
-const { createSkill, snapshotDirectoryFiles } = require("./links");
+const { applyUpstreamUpdate, createImportedSkill, createUpstreamChecks, includeUpstreamPath,
+    OPTIONAL_DOCUMENT, readUpdateSource, referencedDocuments, upstreamSource } = require("./upstream");
 
-const EXCLUDED_SEGMENTS = new Set([".git", ".github", ".gitignore", "node_modules"]);
-const PLUGIN_DIRECTORIES = new Set([".agent-plugin", ".claude-plugin", ".codex-plugin", ".cursor-plugin"]);
-const PACKAGING_FILES = new Set(["plugin.json", "marketplace.json", ".mcp.json", "mcp.json", ".app.json", "hooks/hooks.json"]);
-const HARNESS_PATHS = [
-    /(?:^|\/)agents\/openai\.ya?ml(?:\/|$)/,
-    /(?:^|\/)\.claude\/(?:settings(?:\.local)?\.json|agents|commands)(?:\/|$)/,
-    /(?:^|\/)\.codex\/config\.toml(?:\/|$)/,
-    /(?:^|\/)\.cursor\/rules(?:\/|$)/,
-    /(?:^|\/)\.gemini\/settings\.json(?:\/|$)/,
-];
-const OPTIONAL_DOCUMENT = /^(?:readme|changelog|version)(?:(?:\.[\w-]+)*\.(?:md|markdown|mdx|rst|txt|adoc|asciidoc|textile|org|html?|pdf))?$/i;
-const REFERENCE_TOKEN = /"([^"\r\n]+)"|'([^'\r\n]+)'|`([^`\r\n]+)`|[^\s"'`<>()[\]{}:;|=,!?&，。；：！？、]+/g;
 const RAW_HEADERS = { "User-Agent": "agents-manager-obsidian-plugin" };
 const API_HEADERS = { ...RAW_HEADERS, Accept: "application/vnd.github+json" };
 
@@ -80,21 +67,6 @@ async function fetchBuffer(url) {
 
 function encodeUriPath(repoPath) {
     return repoPath.split("/").map(encodeURIComponent).join("/");
-}
-
-function includeUpstreamPath(relPath, legacy) {
-    if (typeof relPath !== "string" || !relPath || /[\\:\0-\x1f]/.test(relPath)) {
-        throw new Error("上游包含不安全的文件路径：" + relPath);
-    }
-    const segments = relPath.split("/");
-    if (segments.some(seg => !seg || seg === "." || seg === "..")) {
-        throw new Error("上游包含不安全的文件路径：" + relPath);
-    }
-    if (segments.some(seg => EXCLUDED_SEGMENTS.has(seg.toLowerCase()))) return false;
-    const lower = relPath.toLowerCase();
-    if (legacy) return lower !== "agents/openai.yaml";
-    return !segments.some(seg => PLUGIN_DIRECTORIES.has(seg.toLowerCase())) &&
-        !PACKAGING_FILES.has(lower) && !HARNESS_PATHS.some(pattern => pattern.test(lower));
 }
 
 async function fetchCommits(parsed) {
@@ -172,49 +144,14 @@ async function fetchLatestRevision(url) {
     };
 }
 
-const CHECK_MAX_AGE = 24 * 60 * 60 * 1000;
-
 function revisionStatus(commit, latestCommit) {
     if (typeof commit !== "string" || !/^[0-9a-f]{7,40}$/i.test(commit)) return "unknown-baseline";
     return latestCommit.toLowerCase().startsWith(commit.toLowerCase()) ? "up-to-date" : "update-available";
 }
 
 function createUpdateChecks(app) {
-    const results = new Map();
-    const pending = new Map();
-    const storageKey = url => "agents-manager:github-check:" + url;
-
-    function status(source) {
-        if (!results.has(source.url)) results.set(source.url, app.loadLocalStorage(storageKey(source.url)));
-        const entry = results.get(source.url);
-        if (entry?.error) return entry;
-        if (typeof entry?.latestCommit !== "string" || !entry.latestCommit) return null;
-        const age = Date.now() - entry?.checkedAt;
-        if (!Number.isFinite(age) || age < 0 || age >= CHECK_MAX_AGE) return null;
-        return { ...entry, status: revisionStatus(source.commit, entry.latestCommit) };
-    }
-
-    function fetchLatest(url) {
-        if (pending.has(url)) return pending.get(url);
-        const request = fetchLatestRevision(url).then(result => {
-            if (pending.get(url) === request) {
-                const entry = { latestCommit: result.latestCommit, commitMessage: result.commitMessage, checkedAt: Date.now() };
-                results.set(url, entry);
-                app.saveLocalStorage(storageKey(url), entry);
-            }
-            return result;
-        }, error => {
-            if (pending.get(url) === request) {
-                results.set(url, { error: error.message || String(error) });
-                app.saveLocalStorage(storageKey(url), null);
-            }
-            throw error;
-        }).finally(() => pending.delete(url));
-        pending.set(url, request);
-        return request;
-    }
-
-    return { status, fetchLatest, dispose: () => pending.clear() };
+    return createUpstreamChecks(app, "github", "latestCommit", fetchLatestRevision,
+        (source, latestCommit) => revisionStatus(source.commit, latestCommit));
 }
 
 async function listTreeEntries(parsed, targetSha, legacy) {
@@ -285,45 +222,8 @@ async function downloadEntries(parsed, targetSha, entries) {
     return files;
 }
 
-function* referenceTokens(body) {
-    for (const match of body.matchAll(REFERENCE_TOKEN)) {
-        const quoted = match[1] ?? match[2] ?? match[3];
-        yield quoted ?? match[0];
-        if (quoted) {
-            for (const part of quoted.matchAll(REFERENCE_TOKEN)) {
-                yield part[1] ?? part[2] ?? part[3] ?? part[0];
-            }
-        }
-    }
-}
-
-function referencedDocuments(files, candidates) {
-    const knownPaths = new Set(candidates.map(entry => entry.rel));
-    const found = new Set();
-    for (const file of files) {
-        const body = Buffer.from(file.base64, "base64").toString("utf8");
-        if (body.includes("\0") || body.includes("\ufffd")) continue;
-        // Check both standalone quoted paths and paths inside inline commands.
-        for (const reference of referenceTokens(body)) {
-            let token = reference.split("#")[0].replace(/[.,]+$/, "");
-            try {
-                token = decodeURIComponent(token).replace(/\\+/g, "/");
-            } catch {
-                continue;
-            }
-            if (token.startsWith("/") || token.includes("://") || !OPTIONAL_DOCUMENT.test(posix.basename(token))) continue;
-            const adjacent = posix.join(posix.dirname(file.rel), token);
-            const rel = knownPaths.has(adjacent) ? adjacent : posix.normalize(token);
-            if (knownPaths.has(rel)) found.add(rel);
-        }
-    }
-    return found;
-}
-
-async function downloadSkillFiles(parsed, commit, legacy = false) {
-    const entries = await listTreeEntries(parsed, commit, legacy);
-    if (legacy) return downloadEntries(parsed, commit, entries);
-
+async function downloadSkillFiles(parsed, commit) {
+    const entries = await listTreeEntries(parsed, commit, false);
     let optional = entries.filter(entry => OPTIONAL_DOCUMENT.test(posix.basename(entry.rel)));
     const files = await downloadEntries(parsed, commit, entries.filter(entry => !OPTIONAL_DOCUMENT.test(posix.basename(entry.rel))));
     let references = files;
@@ -336,122 +236,41 @@ async function downloadSkillFiles(parsed, commit, legacy = false) {
     return files.sort((a, b) => a.rel.localeCompare(b.rel));
 }
 
-function fingerprint(file) {
-    return { hash: createHash("sha256").update(file.base64, "base64").digest("hex"), mode: file.mode };
-}
-
-function upstreamSource(url, commit, files) {
-    return {
-        kind: "github", url, commit, updatedAt: new Date().toISOString(),
-        baseline: Object.fromEntries(files.map(file => [file.rel, fingerprint(file)])),
-    };
-}
-
-async function loadBaseline(source, parsed) {
-    if (source.baseline != null) {
-        if (!Object.hasOwn(source.baseline, "SKILL.md") || Object.values(source.baseline).some(file =>
-            !/^[0-9a-f]{64}$/.test(file?.hash || "") || ![0o644, 0o755].includes(file?.mode))) {
-            throw new Error("技能的上游文件记录无法核对，已暂停更新以保护本地文件。");
-        }
-        return source.baseline;
-    }
-    if (!/^[0-9a-f]{7,40}$/i.test(source.commit || "")) {
-        throw new Error("缺少可核对的上游提交。请在来源设置中填写当前技能复制自的提交，再检查更新。");
-    }
+async function previouslyCopiedPaths(source, parsed) {
+    if (source.baseline && Object.hasOwn(source.baseline, "SKILL.md")) return Object.keys(source.baseline);
+    if (!/^[0-9a-f]{7,40}$/i.test(source.commit || "")) return [];
     try {
-        const files = await downloadSkillFiles(parsed, source.commit, true);
-        return Object.fromEntries(files.map(file => [file.rel, fingerprint(file)]));
-    } catch (error) {
-        throw new Error("无法读取已复制的上游提交，已暂停更新以保护本地文件。\n" + error.message);
+        const entries = await listTreeEntries(parsed, source.commit, true);
+        return entries.filter(entry => entry.type === "blob" && entry.mode !== "120000").map(entry => entry.rel);
+    } catch {
+        // Without the old file list, keep local-only paths during this update.
+        return [];
     }
-}
-
-function mergeSkillFiles(beforeFiles, baseline, upstreamFiles, upstreamBaseline) {
-    const local = new Map(beforeFiles.map(file => [file.rel, file]));
-    const upstream = new Map(upstreamFiles.map(file => [file.rel, file]));
-    const conflicts = [];
-    let removedDocuments = [];
-    for (const rel of new Set([...Object.keys(baseline), ...upstream.keys()])) {
-        const previous = Object.hasOwn(baseline, rel) ? baseline[rel] : undefined;
-        const next = Object.hasOwn(upstreamBaseline, rel) ? upstreamBaseline[rel] : undefined;
-        if (previous?.hash === next?.hash && previous?.mode === next?.mode) continue;
-
-        const current = local.get(rel);
-        const disk = current && fingerprint(current);
-        const matches = candidate => disk?.hash === candidate?.hash &&
-            (process.platform === "win32" || disk?.mode === candidate?.mode);
-        if (matches(next)) continue;
-        if (!matches(previous)) {
-            conflicts.push(rel);
-            continue;
-        }
-        if (upstream.has(rel)) {
-            local.set(rel, upstream.get(rel));
-        } else {
-            if (current && OPTIONAL_DOCUMENT.test(posix.basename(rel))) removedDocuments.push(current);
-            local.delete(rel);
-        }
-    }
-    if (conflicts.length) {
-        throw new Error("以下文件的本地改动与上游变更冲突，已暂停本次更新。请核对差异并保留需要的内容后重试。\n" +
-            conflicts.join("\n"));
-    }
-    let references = [...local.values()];
-    while (removedDocuments.length && references.length) {
-        const required = referencedDocuments(references, removedDocuments);
-        references = removedDocuments.filter(file => required.has(file.rel));
-        for (const file of references) local.set(file.rel, file);
-        removedDocuments = removedDocuments.filter(file => !required.has(file.rel));
-    }
-    return [...local.values()].sort((a, b) => a.rel.localeCompare(b.rel));
 }
 
 async function updateGitHubSkill(history, stateRoot, skill, checks) {
-    const previous = readSkillSources(stateRoot).skills[skill.sourceKey];
-    if (previous?.kind !== "github" || previous.url !== skill.source.url ||
-        (previous.commit || "") !== skill.source.commit) {
-        throw new Error("技能来源记录已发生变化，请刷新后重试。");
-    }
-    const check = await checks.fetchLatest(previous.url);
-    if (revisionStatus(previous.commit, check.latestCommit) === "up-to-date") return null;
-    const files = await downloadSkillFiles(check.parsed, check.latestCommit);
-    const baseline = await loadBaseline(previous, check.parsed);
-    const source = upstreamSource(previous.url, check.latestCommit, files);
-    const beforeEmptyDirs = [];
-    const beforeFiles = snapshotDirectoryFiles(skill.dir, beforeEmptyDirs);
-    const afterFiles = mergeSkillFiles(beforeFiles, baseline, files, source.baseline);
-    if (!afterFiles.some(file => file.rel === "SKILL.md")) {
-        throw new Error("本地技能目录已缺少 SKILL.md，请刷新后重试。");
-    }
-    await history.apply({
-        type: "github-update",
-        preserveLocalFiles: true,
-        label: "更新 " + skill.name + "（" + source.commit.slice(0, 7) + "）",
-        skillDir: skill.dir,
-        sourceKey: skill.sourceKey,
-        beforeEmptyDirs,
-        beforeFiles,
-        afterFiles,
-        ...skillSourceChange(stateRoot, skill.sourceKey, source, previous),
-    });
-
-    return { latestCommit: source.commit };
+    const previous = readUpdateSource(stateRoot, skill, "commit");
+    const { parsed, latestCommit } = await checks.fetchLatest(previous.url);
+    if (revisionStatus(previous.commit, latestCommit) === "up-to-date") return null;
+    const files = await downloadSkillFiles(parsed, latestCommit);
+    const previousPaths = await previouslyCopiedPaths(previous, parsed);
+    const source = upstreamSource({ kind: "github", url: previous.url, commit: latestCommit }, files);
+    const label = latestCommit.slice(0, 7);
+    await applyUpstreamUpdate(history, stateRoot, skill, previous, source, previousPaths, files, label);
+    return { label };
 }
 
 async function importGitHubSkill(history, stateRoot, scope, url, checks) {
-    const check = await checks.fetchLatest(url);
-    const { parsed, latestCommit } = check;
+    const { parsed, latestCommit } = await checks.fetchLatest(url);
     const files = await downloadSkillFiles(parsed, latestCommit);
-    const source = upstreamSource(url, latestCommit, files);
-    const md = files.find(file => file.rel === "SKILL.md");
-    const frontmatter = parseSkillFrontmatter(Buffer.from(md.base64, "base64").toString("utf8"));
+    const source = upstreamSource({ kind: "github", url, commit: latestCommit }, files);
     const fallback = parsed.subpath.split("/").at(-1) || parsed.repo;
-    const skill = skillCreationTarget(scope, frontmatter.name || fallback);
-    return createSkill(history, skill, files, skillSourceChange(stateRoot, skill.sourceKey, source));
+    return createImportedSkill(history, stateRoot, scope, source, files, fallback);
 }
 
 module.exports = {
     parseGitHubUrl,
+    downloadSkillFiles,
     createUpdateChecks,
     updateGitHubSkill,
     importGitHubSkill,

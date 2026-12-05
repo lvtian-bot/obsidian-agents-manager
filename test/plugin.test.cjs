@@ -5,6 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { runInNewContext } = require("node:vm");
+const { crc32 } = require("node:zlib");
 
 const bundle = fs.readFileSync(path.join(__dirname, "..", "main.js"), "utf8");
 
@@ -25,6 +26,40 @@ function legacySkillResponse(url, directory, files) {
         return { ok: true, arrayBuffer: async () => Buffer.from(files[rel]) };
     }
     return null;
+}
+
+function storedZip(files) {
+    const entries = [];
+    const central = [];
+    let offset = 0;
+    for (const [file, text] of Object.entries(files)) {
+        const name = Buffer.from(file);
+        const bytes = Buffer.from(text);
+        const checksum = crc32(bytes);
+        const local = Buffer.alloc(30);
+        local.writeUInt32LE(0x04034b50, 0);
+        local.writeUInt32LE(checksum, 14);
+        local.writeUInt32LE(bytes.length, 18);
+        local.writeUInt32LE(bytes.length, 22);
+        local.writeUInt16LE(name.length, 26);
+        const index = Buffer.alloc(46);
+        index.writeUInt32LE(0x02014b50, 0);
+        index.writeUInt32LE(checksum, 16);
+        index.writeUInt32LE(bytes.length, 20);
+        index.writeUInt32LE(bytes.length, 24);
+        index.writeUInt16LE(name.length, 28);
+        index.writeUInt32LE(offset, 42);
+        entries.push(local, name, bytes);
+        central.push(index, name);
+        offset += local.length + name.length + bytes.length;
+    }
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0);
+    end.writeUInt16LE(central.length / 2, 8);
+    end.writeUInt16LE(central.length / 2, 10);
+    end.writeUInt32LE(central.reduce((size, bytes) => size + bytes.length, 0), 12);
+    end.writeUInt32LE(offset, 16);
+    return Buffer.concat([...entries, ...central, end]);
 }
 
 class Element {
@@ -265,7 +300,7 @@ async function loadPlugin(app, options = {}) {
         process: { platform: process.platform },
         console: { log() {}, error: (error) => assert.fail(String(error)) },
         fetch: options.fetch,
-        Buffer, TextDecoder, URL, URLSearchParams, AbortController,
+        Buffer, TextDecoder, URL, URLSearchParams, AbortController, AbortSignal, setImmediate,
         setTimeout() {},
         clearTimeout() {},
     });
@@ -1641,7 +1676,7 @@ test("技能管理可新建自建技能和导入 GitHub 技能，支持在空项
     const field = label => find(node => node.getAttribute("aria-label") === label).at(-1);
     const open = kind => {
         find(node => node.tag === "button" && node.textContent === "新建技能")[0].onclick();
-        assert.deepEqual(menu.map(item => item.title), ["自建", "GitHub"]);
+        assert.deepEqual(menu.map(item => item.title), ["自建", "GitHub", "ClawHub"]);
         menu.find(item => item.title === kind).action();
     };
     await invoke("manage-skills");
@@ -1698,6 +1733,86 @@ test("技能管理可新建自建技能和导入 GitHub 技能，支持在空项
     await button("撤销上次操作").onclick();
     assert.equal(fs.existsSync(dir), false);
     assert.equal(fs.existsSync(sourcesPath), false);
+});
+
+test("ClawHub 可通过新建技能导入、检查并直接更新，撤销恢复旧版与本地内容", async t => {
+    const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "agents-clawhub-skill-"));
+    t.after(() => fs.rmSync(fixtureDir, { recursive: true, force: true }));
+    const vault = path.join(fixtureDir, "vault");
+    const directory = path.join(fixtureDir, "home", ".agents", "skills", "claw-demo");
+    const markdown = path.join(directory, "SKILL.md");
+    const sourcesPath = path.join(vault, ".obsidian", "plugins", "agents-manager", "sync", "skills-sources.json");
+    const readSource = () => JSON.parse(fs.readFileSync(sourcesPath, "utf8")).skills["user/claw-demo"];
+    const frontmatter = "---\nname: claw-demo\ndescription: 测试技能\n---\n";
+    let menu;
+    let latestVersion = "1.0.0";
+    let publisher = "demo-publisher";
+    let invalidArchive = false;
+    const archives = {
+        "1.0.0": storedZip({ "SKILL.md": frontmatter + "旧版", "assets/old.txt": "旧文件",
+            "agents/openai.yaml": "专用配置", "_meta.json": "ClawHub 元数据" }),
+        "2.1.0": storedZip({ "SKILL.md": frontmatter + "新版", "README.md": "使用说明" }),
+    };
+    const plugin = await loadPlugin({ vault: { adapter: { getBasePath: () => vault } } }, {
+        fixtureDir, notices: [], menu: items => { menu = items; },
+        async fetch(url) {
+            const request = new URL(url);
+            assert.equal(request.origin, "https://clawhub.ai");
+            assert.equal(request.searchParams.get("ownerHandle"), "demo-publisher");
+            if (request.pathname === "/api/v1/skills/claw-demo") {
+                return Response.json({ owner: { handle: publisher }, latestVersion: { version: latestVersion } });
+            }
+            assert.equal(request.pathname, "/api/v1/download");
+            assert.equal(request.searchParams.get("slug"), "claw-demo");
+            assert.equal(request.searchParams.get("version"), latestVersion);
+            const bytes = invalidArchive ? storedZip({ "../outside.txt": "范围外文件", "SKILL.md": frontmatter }) : archives[latestVersion];
+            return new Response(bytes, { headers: { "Content-Type": "application/zip" } });
+        },
+    });
+    const find = predicate => findElements(plugin.body, predicate);
+    const button = label => find(node => node.tag === "button" && node.textContent === label).at(-1);
+    const field = label => find(node => node.getAttribute("aria-label") === label).at(-1);
+    await plugin.invoke("manage-skills");
+    button("新建技能").onclick();
+    menu.find(item => item.title === "ClawHub").action();
+    field("ClawHub 技能链接").value = "https://clawhub.ai/demo-publisher/skills/claw-demo?ref=share";
+    publisher = "wrong-publisher";
+    await button("导入").onclick();
+    assert.equal(fs.existsSync(directory), false);
+    assert.equal(fs.existsSync(sourcesPath), false);
+    assert.ok(find(node => node.textContent?.includes("发布者与链接不一致")).length);
+    publisher = "demo-publisher";
+    invalidArchive = true;
+    await button("导入").onclick();
+    assert.equal(fs.existsSync(directory), false);
+    assert.equal(fs.existsSync(sourcesPath), false);
+    assert.ok(find(node => node.textContent?.includes("outside.txt")).length);
+    invalidArchive = false;
+    await button("导入").onclick();
+    assert.equal(plugin.plugin.modals.size, 0);
+    assert.equal(field("类型").value, "clawhub");
+    assert.equal(readSource().url, "https://clawhub.ai/demo-publisher/skills/claw-demo");
+    assert.equal(readSource().version, "1.0.0");
+    assert.equal(fs.readFileSync(markdown, "utf8"), frontmatter + "旧版");
+    for (const rel of ["_meta.json", "agents/openai.yaml"]) assert.ok(!fs.existsSync(path.join(directory, rel)));
+
+    fs.writeFileSync(markdown, frontmatter + "本地调整");
+    latestVersion = "2.1.0";
+    await button("检查更新").onclick();
+    assert.ok(find(node => node.textContent === "发现新版本：2.1.0").length);
+    await button("更新").onclick();
+    assert.equal(plugin.plugin.modals.size, 0);
+    assert.equal(readSource().version, "2.1.0");
+    assert.equal(fs.readFileSync(markdown, "utf8"), frontmatter + "新版");
+    assert.equal(fs.readFileSync(path.join(directory, "README.md"), "utf8"), "使用说明");
+    assert.equal(fs.existsSync(path.join(directory, "assets", "old.txt")), false);
+
+    await button("撤销上次操作").onclick();
+    assert.equal(readSource().version, "1.0.0");
+    assert.equal(fs.readFileSync(markdown, "utf8"), frontmatter + "本地调整");
+    assert.equal(fs.readFileSync(path.join(directory, "assets", "old.txt"), "utf8"), "旧文件");
+    assert.equal(fs.existsSync(path.join(directory, "README.md")), false);
+    await plugin.closeWorkspace();
 });
 
 test("技能管理支持工作区切换、检查、自建编辑、逐个分发、整目录转换及 GitHub 更新与撤销", async (t) => {
@@ -1910,7 +2025,7 @@ test("技能管理支持工作区切换、检查、自建编辑、逐个分发�
     for (const pane of skillContent.children[1].children) {
         const scopeActions = pane.children[0].children[1];
         assert.deepEqual(scopeActions.children.map(n => n.textContent), ["新建技能", "管理分发目标", "检查更新"]);
-        assert.equal(scopeActions.children[2].title, "检查所有仓库的 GitHub 技能");
+        assert.equal(scopeActions.children[2].title, "检查所有仓库的 GitHub 和 ClawHub 技能");
     }
     assert.deepEqual(skillActions.children.map(n => n.textContent), ["一键分发"]);
     assert.equal(skillRecord.children[1], sButton("撤销上次操作"));
@@ -2098,10 +2213,14 @@ test("技能管理支持工作区切换、检查、自建编辑、逐个分发�
     assert.equal(gogRow.children.length, 5);
     assert.deepEqual(actionCell.children, [sourceButton]);
 
-    // 点击「更新」直接更新（无安全确认弹窗）
+    const gogMarkdown = path.join(userSkillsRoot, "gog", "SKILL.md");
+    const localMarkdown = read(gogMarkdown) + "\n更新前的本地改动\n";
+    write(gogMarkdown, localMarkdown);
     await sButton("更新").onclick();
+    assert.equal(plugin.plugin.modals.size, 0);
     assert.equal(typeFor("gog").closest("tr").children[0].children[0].children.length, 1);
-    assert.match(read(path.join(userSkillsRoot, "gog", "SKILL.md")), /新版 Google CLI/);
+    assert.match(read(gogMarkdown), /新版 Google CLI/);
+    assert.doesNotMatch(read(gogMarkdown), /更新前的本地改动/);
     assert.deepEqual(fs.readFileSync(path.join(userSkillsRoot, "gog", "assets", "icon.bin")), binaryBytes);
     assert.equal(fs.existsSync(path.join(userSkillsRoot, "gog", ".github")), false);
     assert.equal(fs.existsSync(path.join(userSkillsRoot, "gog", "agents", "openai.yaml")), false);
@@ -2112,7 +2231,7 @@ test("技能管理支持工作区切换、检查、自建编辑、逐个分发�
     // 撤销 GitHub 更新，恢复旧文件与旧 commit 基线
     await sButton("撤销上次操作").onclick();
     await tick();
-    assert.match(read(path.join(userSkillsRoot, "gog", "SKILL.md")), /旧版本/);
+    assert.equal(read(gogMarkdown), localMarkdown);
     assert.equal(read(path.join(userSkillsRoot, "gog", "stale.txt")), "待删除旧文件\n");
     assert.equal(fs.existsSync(path.join(userSkillsRoot, "gog", "assets", "icon.bin")), false);
     const restoredSources = JSON.parse(read(path.join(syncDir, "skills-sources.json")));
@@ -2176,7 +2295,7 @@ test("技能更新先显示列表，打开时按来源复用一天的结果，�
     await firstCheck;
     assert.ok(checkButtons.every(button => !button.disabled));
     assert.deepEqual(buttons("检查更新"), checkButtons);
-    assert.deepEqual(updateSkills(), ["alpha"]);
+    assert.deepEqual(updateSkills(), ["alpha", "gamma"]);
     assert.ok(!buttons("更新")[0].disabled);
     assert.ok(findElements(plugin.body, node => node.textContent === "已是最新（2222222）").length);
     assert.ok(findElements(plugin.body, node => node.textContent === "基线未知，最新提交：2222222").length);
@@ -2187,7 +2306,7 @@ test("技能更新先显示列表，打开时按来源复用一天的结果，�
     plugin = await startup();
     await plugin.invoke("manage-skills");
     assert.equal(requests, 1);
-    assert.deepEqual(updateSkills(), ["alpha"]);
+    assert.deepEqual(updateSkills(), ["alpha", "gamma"]);
     const manual = buttons("检查更新")[0].onclick();
     assert.equal(requests, 2);
     finishRequest({ ok: false, status: 429, text: async () => "" });
@@ -2199,7 +2318,7 @@ test("技能更新先显示列表，打开时按来源复用一天的结果，�
     assert.equal(requests, 3);
     success();
     await tick();
-    assert.deepEqual(updateSkills(), ["alpha"]);
+    assert.deepEqual(updateSkills(), ["alpha", "gamma"]);
     await plugin.closeWorkspace();
     const [key, entry] = [...localStorage][0];
     localStorage.set(key, { ...entry, checkedAt: Date.now() - 24 * 60 * 60 * 1000 });
@@ -2209,7 +2328,7 @@ test("技能更新先显示列表，打开时按来源复用一天的结果，�
     assert.deepEqual(updateSkills(), []);
     success();
     await tick();
-    assert.deepEqual(updateSkills(), ["alpha"]);
+    assert.deepEqual(updateSkills(), ["alpha", "gamma"]);
     assert.equal(notices.length, 2);
     assert.equal(fs.existsSync(path.join(sync, "skills-last-operation.json")), false);
     await plugin.closeWorkspace();
