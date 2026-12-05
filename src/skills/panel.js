@@ -38,7 +38,7 @@ const SKILL_CELL_STYLE =
 const SKILL_ACTION_STYLE =
     "font-size:var(--am-font-control);padding:3px 7px;min-height:28px;height:auto;white-space:nowrap;";
 const SKILL_NAME_MIN_WIDTH = 188;
-const SKILL_TYPE_WIDTH = 94;
+const SKILL_TYPE_WIDTH = "calc(16px + var(--font-ui-small, 13px) * 5.75)";
 const SKILL_ACTION_WIDTH = 48;
 const SKILL_HARNESS_WIDTH = 76;
 const TRUNCATE_STYLE = "min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
@@ -168,7 +168,8 @@ function mountSkills(plugin, host) {
     }
 
     function skillTypeSelect(label, value) {
-        const select = el("select", "font-size:var(--am-font-control);");
+        const select = el("select", "font-size:var(--font-ui-small,13px);max-width:100%;padding-inline:.45em 1.6em;");
+        select.className = "dropdown";
         select.setAttribute("aria-label", label);
         for (const [kind, name] of [["self", "自建"], ["github", "GitHub"]]) {
             const option = el("option", null, name);
@@ -746,8 +747,6 @@ function mountSkills(plugin, host) {
 
         const typeCell = el("td", SKILL_CELL_STYLE);
         const typeSelect = skillTypeSelect("类型", skill.source.kind);
-        typeSelect.style.fontSize = "var(--font-ui-small,13px)";
-        typeSelect.style.maxWidth = "100%";
         typeSelect.title = skill.name;
         typeSelect.onchange = () => changeSkillType(typeSelect, skill);
         typeCell.appendChild(typeSelect);
@@ -854,11 +853,12 @@ function mountSkills(plugin, host) {
         const scroll = el("div", "overflow-x:auto;max-width:100%;");
         scroll.tabIndex = 0;
         scroll.setAttribute("aria-label", "技能");
-        const minWidth = SKILL_NAME_MIN_WIDTH + SKILL_TYPE_WIDTH + SKILL_ACTION_WIDTH + harnessColumns * SKILL_HARNESS_WIDTH;
-        const table = el("table", "width:100%;border-collapse:collapse;table-layout:fixed;margin:0;min-width:" + minWidth + "px;");
+        const fixedWidth = SKILL_NAME_MIN_WIDTH + SKILL_ACTION_WIDTH + harnessColumns * SKILL_HARNESS_WIDTH;
+        const table = el("table", "width:100%;border-collapse:collapse;table-layout:fixed;margin:0;" +
+            "min-width:calc(" + fixedWidth + "px + " + SKILL_TYPE_WIDTH + ");");
         const colgroup = el("colgroup");
         colgroup.appendChild(el("col"));
-        colgroup.appendChild(el("col", "width:" + SKILL_TYPE_WIDTH + "px;"));
+        colgroup.appendChild(el("col", "width:" + SKILL_TYPE_WIDTH + ";"));
         colgroup.appendChild(el("col", "width:" + SKILL_ACTION_WIDTH + "px;"));
         if (harnessColumns) {
             const harnessCols = el("col", "width:" + SKILL_HARNESS_WIDTH + "px;");

@@ -2086,7 +2086,8 @@ test("技能管理支持工作区切换、检查、自建编辑、逐个分发�
     assert.match(infoLine.style.cssText, /display:flex/);
     assert.equal(infoLine.children.length, 1);
     assert.equal(typeFor("gog").parent, typeCell);
-    assert.equal(typeFor("gog").style.fontSize, "var(--font-ui-small,13px)");
+    assert.equal(typeFor("gog").className, "dropdown");
+    assert.match(typeFor("gog").style.cssText, /font-size:var\(--font-ui-small,13px\)/);
     assert.deepEqual(actionCell.children, [sourceButton]);
     assert.equal(linkSwitch("gog", "CustomTool").closest("td"), gogRow.children[4]);
 
