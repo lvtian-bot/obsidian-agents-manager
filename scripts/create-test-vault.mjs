@@ -27,7 +27,13 @@ for (const file of ["manifest.json", "main.js"]) {
 const userTarget = path.join(targets, "example-agent", "instructions.md");
 await write(path.join(vault, "用户指令.md"), "请保留来源。\n");
 await write(userTarget, "请标注日期。\n");
-await write(path.join(vault, "示例笔记.md"), "这是一篇用于验证选区翻译和笔记总结的合成笔记。\n");
+await write(path.join(vault, "示例笔记.md"), "This is a synthetic note for translation and summary preview.\n");
+await write(path.join(vault, "示例文献笔记.md"), [
+    "---", "note_type: 文献笔记", "content_type:", "---", "",
+    "# 总结提炼", "", "", "---", "",
+    "# 阳台盆栽的养护方法", "",
+    "浇水前先检查土壤表面。土壤干燥时浇透，并沥去托盘积水。将盆栽放在光照充分、通风良好的位置。", "",
+].join("\n"));
 
 const projects = [];
 for (const type of ["work", "code"]) {
@@ -50,7 +56,7 @@ await json(path.join(plugin, "data.json"), {
     skillUserTargets: {},
     skillProjectTargets: { "样例 Claude": ".claude/skills" },
     endpoint: "http://127.0.0.1:1/v1/chat/completions",
-    model: "fixture", templates: {}, defaultTemplate: "",
+    model: "fixture", singleTemplate: "",
 });
 
 console.log(vault);

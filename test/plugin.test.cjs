@@ -244,7 +244,7 @@ async function loadPlugin(app, options = {}) {
                     unload() { this.loaded = false; }
                 };
                 return { Notice, Plugin, Modal, ItemView, Setting, Menu, ToggleComponent, setIcon, Component,
-                    getFrontMatterInfo, MarkdownRenderer, PluginSettingTab: class {}, FuzzySuggestModal: class {
+                    getFrontMatterInfo, parseYaml: options.parseYaml, MarkdownRenderer, PluginSettingTab: class {}, FuzzySuggestModal: class {
                     constructor(app) { this.app = app; }
                     open() { options.pick(this); }
                     onClose() {}
@@ -300,7 +300,7 @@ test("总结与翻译分别注册，快捷键由使用者绑定", async () => {
     assert.ok(commands.every((command) => !Object.hasOwn(command, "hotkeys")));
 });
 
-test("设置页保留旧配置，可选笔记、增删行，并在出错时保留草稿", async () => {
+test("设置页保留旧连接与单一提示词，可选笔记，并在出错时保留草稿", async () => {
     const saved = [];
     const notices = [];
     const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "agents-settings-"));
@@ -312,13 +312,12 @@ test("设置页保留旧配置，可选笔记、增删行，并在出错时保�
         } };
         const { plugin: fresh } = await loadPlugin(app, options);
         assert.deepEqual(Object.keys(fresh.settings.targets), []);
-        assert.equal(fresh.settings.summaryMode, "single");
-        assert.equal(fresh.settings.typeProperty, "");
+        assert.equal(fresh.settings.singleTemplate, "");
         fs.mkdirSync(path.join(fixtureDir, ".obsidian", "nascence-sync"), { recursive: true });
         const { plugin } = await loadPlugin(app, {
             ...options,
             settings: {
-                templates: { 文章: "旧模板.md" }, extra: 7,
+                summaryMode: "single", singleTemplate: "单独.md", templates: { 文章: "旧模板.md" }, extra: 7,
                 endpoint: "https://legacy.example.org/v1/chat/completions",
                 model: "saved-model", credentialVariable: "SAVED_API_KEY",
             },
@@ -337,8 +336,9 @@ test("设置页保留旧配置，可选笔记、增删行，并在出错时保�
         assert.equal(nodes(element => element.textContent === "用户指令目标").length, 0);
         assert.equal(button("添加目标"), undefined);
         assert.equal(fields("移除 Claude").length, 0);
-        assert.equal(fields("提示词笔记")[0].value, "旧模板.md");
-        assert.equal(fields("总结模式")[0].value, "multiple");
+        assert.equal(fields("总结提示词")[0].value, "单独.md");
+        assert.equal(fields("提示词笔记").length, 0);
+        assert.equal(fields("总结模式").length, 0);
         assert.equal(fields("模型")[0].value, "custom");
         assert.equal(fields("模型接口")[0].value, "https://legacy.example.org/v1/chat/completions");
         assert.equal(fields("模型名称")[0].value, "saved-model");
@@ -346,9 +346,9 @@ test("设置页保留旧配置，可选笔记、增删行，并在出错时保�
         assert.equal(fields("API Key")[0].value, "");
         assert.equal(nodes(element => element.tag === "details").length, 0);
         assert.equal(button("保存设置"), undefined);
-        fields("选择未匹配时使用的提示词")[0].onclick();
+        fields("选择总结提示词")[0].onclick();
         await plugin._settingsQueue;
-        assert.equal(plugin.settings.defaultTemplate, "模板/摘要.md");
+        assert.equal(plugin.settings.singleTemplate, "模板/摘要.md");
         await change("模型接口", "无效地址");
         assert.equal(fields("模型接口")[0].getAttribute("aria-invalid"), "true");
         assert.equal(saved.length, 1);
@@ -362,34 +362,20 @@ test("设置页保留旧配置，可选笔记、增删行，并在出错时保�
         assert.equal(saved[1].endpoint, "https://example.org/v1/chat/completions");
         assert.deepEqual(notices, []);
         tab.display();
-        assert.equal(fields("未匹配时使用的提示词")[0].value, "模板/摘要.md");
-        plugin.settings.targets = { Codex: "~/legacy.md", 自定义: "~/custom.md" };
-        tab.display();
-        await change("总结模式", "single");
-        assert.deepEqual({ ...saved.at(-1).targets }, { Codex: "~/legacy.md", 自定义: "~/custom.md" });
-        await change("总结提示词", "单独.md");
-        tab.display();
-        assert.equal(fields("总结模式")[0].value, "single");
-        await change("总结模式", "multiple");
-        await change("匹配属性", "文章类型");
-        button("添加规则").onclick();
-        await change("属性值", "访谈", 1);
-        assert.equal(Object.hasOwn(plugin.settings.templates, "访谈"), false);
-        await change("提示词笔记", "../库外.md", 1);
-        assert.equal(fields("提示词笔记")[1].getAttribute("aria-invalid"), "true");
-        await change("提示词笔记", "访谈摘要.md", 1);
-        await change("属性值", "访谈", 0);
-        assert.equal(fields("属性值")[0].getAttribute("aria-invalid"), "true");
-        assert.equal(plugin.settings.typeProperty, "文章类型");
-        assert.equal(plugin.settings.templates.访谈, "访谈摘要.md");
-        assert.equal(plugin.settings.defaultTemplate, "模板/摘要.md");
-        assert.equal(plugin.settings.singleTemplate, "单独.md");
-        await Promise.all([
-            change("属性值", "访谈记录", 1),
-            change("提示词笔记", "访谈记录.md", 1),
-        ]);
-        await button("移除").onclick();
-        assert.deepEqual({ ...plugin.settings.templates }, { 访谈记录: "访谈记录.md" });
+        assert.equal(fields("总结提示词")[0].value, "模板/摘要.md");
+        assert.equal(Object.hasOwn(saved[1], "templates"), false);
+        assert.equal(Object.hasOwn(saved[1], "summaryMode"), false);
+        await change("总结提示词", "../库外.md");
+        assert.equal(fields("总结提示词")[0].getAttribute("aria-invalid"), "true");
+        assert.equal(plugin.settings.singleTemplate, "模板/摘要.md");
+
+        const legacy = await loadPlugin(app, {
+            settings: { summaryMode: "multiple", singleTemplate: "旧模板.md",
+                defaultTemplate: "旧备用.md", templates: { 文章: "旧模板.md" } },
+        });
+        assert.equal(legacy.plugin.settings.singleTemplate, "");
+        const earlier = await loadPlugin(app, { settings: { defaultTemplate: "通用.md" } });
+        assert.equal(earlier.plugin.settings.singleTemplate, "通用.md");
     } finally {
         fs.rmSync(fixtureDir, { recursive: true, force: true });
     }
@@ -647,112 +633,169 @@ test("没有选区时翻译只提示，不发起模型请求", async () => {
     assert.equal(plugin.body.children.length, 0);
 });
 
-test("AI 命令保持选区翻译、按类型总结及流式内容写回", async () => {
+test("规范文献笔记的摘要区和类型同时更新，原文和其他属性保持原样", async () => {
+    const endpoint = "https://example.org/v1/chat/completions";
+    const file = { path: "样例.md" };
+    const templateFile = { path: "模板.md" };
+    const original = "原文正文\r\n\r\n---\r\n\r\n原文的下一段。\r\n";
+    let stored = "---\r\nnote_type: 文献笔记\r\ncontent_type: '观点视角' # 原分类\r\nsource: https://example.org\r\n---\r\n\r\n" +
+        "# 总结提炼\r\n\r\n## 旧摘要\r\n\r\n旧内容。\r\n\r\n---\r\n\r\n" + original;
+    let writes = 0;
+    const app = {
+        workspace: { getActiveFile: () => file, activeEditor: { editor: {
+            getValue: () => stored.replace(/\r\n/g, "\n"),
+        } } },
+        vault: {
+            getAbstractFileByPath: path => {
+                assert.equal(path, templateFile.path);
+                return templateFile;
+            },
+            async read(target) {
+                assert.equal(target, templateFile);
+                return "---\nprompt: summary\n---\n判断类型并总结。\n<text>{activeNote}</text>";
+            },
+            async process(target, change) {
+                assert.equal(target, file);
+                stored = change(stored);
+                writes++;
+            },
+        },
+    };
+    const plugin = await loadPlugin(app, {
+        parseYaml: () => ({ note_type: "文献笔记", content_type: writes ? "新闻报道" : "观点视角" }),
+        secrets: fixtureModelSecrets(endpoint),
+        settings: { endpoint, model: "my-model", singleTemplate: templateFile.path },
+        async fetch(_url, request) {
+            const body = JSON.parse(request.body);
+            assert.equal(body.stream, true);
+            assert.equal(body.messages[0].content, "判断类型并总结。\n<text>\n" + original.replace(/\r\n/g, "\n") + "</text>");
+            assert.equal(plugin.body.children.length, 0);
+            const chunks = [
+                { choices: [{ delta: { content: "内容类型：新闻报道\n\n## 新标题\n\n" } }] },
+                { choices: [{ delta: { content: "生成的摘要。" }, finish_reason: "stop" }] },
+            ].map(item => "data: " + JSON.stringify(item) + "\n").concat("data: [DONE]\n");
+            return { ok: true, body: new ReadableStream({
+                start(controller) {
+                    for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+                    controller.close();
+                },
+            }) };
+        },
+    });
+    const expected = "---\r\nnote_type: 文献笔记\r\ncontent_type: '新闻报道' # 原分类\r\nsource: https://example.org\r\n---\r\n\r\n" +
+        "# 总结提炼\r\n\r\n## 新标题\r\n\r\n生成的摘要。\r\n\r\n---\r\n\r\n" + original;
+    await plugin.invoke("summarize-note");
+    assert.equal(stored, expected);
+    assert.equal(plugin.body.children.length, 0);
+    await plugin.invoke("summarize-note");
+    assert.equal(stored, expected);
+    assert.equal(writes, 2);
+});
+
+test("阅读模式下可填写空白摘要和类型，使用内置提示词", async () => {
+    const endpoint = "https://example.org/v1/chat/completions";
+    const file = { path: "待总结.md" };
+    const original = "---\nnote_type: 文献笔记\ncontent_type: # 待分类\n---\n\n# 总结提炼\n\n---\n\n原文。\n";
+    let stored = original;
+    const plugin = await loadPlugin({
+        workspace: { getActiveFile: () => file },
+        vault: {
+            async read() { return stored; },
+            async process(_file, update) { stored = update(stored); },
+        },
+    }, {
+        parseYaml: () => ({ note_type: "文献笔记", content_type: null }),
+        secrets: fixtureModelSecrets(endpoint),
+        settings: { endpoint, model: "my-model" },
+        async fetch(_url, request) {
+            const sent = JSON.parse(request.body).messages[0].content;
+            assert.match(sent, /新闻报道、观点视角、知识教程/);
+            assert.ok(sent.endsWith("原文。\n"));
+            assert.doesNotMatch(sent, /总结提炼|待分类/);
+            return { ok: true, json: async () => ({
+                choices: [{ message: { content: "内容类型：观点视角\n\n## 标题\n\n摘要。" }, finish_reason: "stop" }],
+            }) };
+        },
+    });
+    await plugin.invoke("summarize-note");
+    assert.equal(plugin.body.children.length, 0);
+    assert.equal(stored, original
+        .replace("content_type: #", "content_type: 观点视角 #")
+        .replace("# 总结提炼\n\n---", "# 总结提炼\n\n## 标题\n\n摘要。\n\n---"));
+});
+
+test("结构不规范、结果有误或笔记在生成期间变化时，摘要只供复制", async (t) => {
+    const endpoint = "https://example.org/v1/chat/completions";
+    const valid = "---\nnote_type: 文献笔记\ncontent_type:\n---\n\n# 总结提炼\n\n---\n\n合成原文。\n";
+    const output = "内容类型：知识教程\n\n## 标题\n\n合成摘要。";
     const cases = [
-        ["观点视角", "Selected passage", null],
-        ["新闻报道", "", "新闻简讯"],
-        ["观点视角", "", "观点视角"],
-        ["知识教程", "", "知识教程"],
-        [null, "", "观点视角"],
-        ["新闻报道", "样例", "新闻简讯"],
-        ["新闻报道", "样例", "单独", "single"],
+        { name: "普通笔记", note: "# 任意标题\n\n正文" },
+        { name: "其它笔记类型", metadata: { note_type: "永久笔记", content_type: null } },
+        { name: "缺少类型属性", metadata: { note_type: "文献笔记" }, note: valid.replace("content_type:\n", "") },
+        { name: "YAML 无法解析", invalidYaml: true },
+        { name: "缺少总结标题", note: valid.replace("# 总结提炼", "# 其它标题") },
+        { name: "缺少正文分隔线", note: valid.replace("# 总结提炼\n\n---", "# 总结提炼") },
+        { name: "摘要中的代码分隔线", note: valid.replace("# 总结提炼\n", "# 总结提炼\n\n~~~\n") },
+        { name: "无效结果类型", response: output.replace("知识教程", "其他") },
+        { name: "摘要内含分隔线", response: output + "\n\n---\n\n第二段" },
+        { name: "内容不完整", response: "内容不完整" },
+        { name: "截断响应", finishReason: "length", notice: "模型在生成时返回错误。" },
+        { name: "中途退出流", truncatedStream: true, notice: "模型在生成时返回错误。" },
+        { name: "磁盘文件已变更", changed: "disk", notice: "原笔记或编辑器已变化，请重新运行。" },
+        { name: "文件已有未保存的改动", changed: "editor", notice: "原笔记或编辑器已变化，请重新运行。" },
+        { name: "已切换笔记", changed: "active", notice: "原笔记或编辑器已变化，请重新运行。" },
     ];
-
-    for (const [type, selection, template, mode] of cases) {
+    for (const scenario of cases) await t.test(scenario.name, async () => {
+        let stored = scenario.note ?? valid;
+        let editorText = stored;
         const file = { path: "样例.md" };
-        const frontmatter = type ? `---\ncontent_type: "${type}"\n---\n` : "";
-        const note = frontmatter + "样例文献正文";
-        const writes = [];
-        const openedTemplates = [];
-
-        const app = {
-            metadataCache: { getFileCache: () => {
-                assert.ok(mode !== "single" && template, "单提示词模式和翻译不读取元数据");
-                return { frontmatter: {文章类型: type} };
-            } },
-            workspace: {
-                getActiveFile: () => file,
-                activeEditor: {
-                    editor: {
-                        getSelection: () => selection,
-                        replaceSelection: (value) => writes.push(value),
-                    },
-                },
-            },
+        let active = file;
+        const response = scenario.response ?? output;
+        const notices = [];
+        let writes = 0;
+        const plugin = await loadPlugin({
+            workspace: { getActiveFile: () => active, activeEditor: { editor: { getValue: () => editorText } } },
             vault: {
-                getAbstractFileByPath(templatePath) {
-                    openedTemplates.push(templatePath);
-                    return { path: templatePath };
-                },
-                async read(target) {
-                    return target === file ? note : "请总结：{activeNote}";
+                async process(target, change) {
+                    assert.equal(target, file);
+                    stored = change(stored);
+                    writes++;
                 },
             },
-        };
-
-        const endpoint = "https://example.org/v1/chat/completions";
-        const plugin = await loadPlugin(app, {
+        }, {
+            notices,
+            parseYaml() {
+                if (scenario.invalidYaml) throw new Error("YAML 格式错误");
+                return scenario.metadata ?? { note_type: "文献笔记", content_type: null };
+            },
+            settings: { endpoint, model: "my-model" },
             secrets: fixtureModelSecrets(endpoint),
-            settings: {
-                endpoint,
-                model: "my-model",
-                typeProperty: "文章类型",
-                ...(mode ? { summaryMode: mode, singleTemplate: "docs/prompts/文献总结-单独.md" } : {}),
-                templates: { 新闻报道: "docs/prompts/文献总结-新闻简讯.md", 观点视角: "docs/prompts/文献总结-观点视角.md", 知识教程: "docs/prompts/文献总结-知识教程.md" },
-                defaultTemplate: "docs/prompts/文献总结-观点视角.md",
-            },
-            async fetch(url, request) {
-                assert.equal(url, "https://example.org/v1/chat/completions");
-                assert.equal(request.headers.Authorization, "Bearer test-key");
-                const body = JSON.parse(request.body);
-                assert.equal(body.model, "my-model");
-                assert.equal(body.stream, true);
-                if (!template) {
-                    assert.match(body.messages[0].content, /Selected passage/);
-                    assert.match(body.messages[0].content, /外文翻译为中文/);
-                    assert.doesNotMatch(body.messages[0].content, /样例文献正文/);
-                } else {
-                    assert.equal(body.messages[0].content, "请总结：" + note);
+            async fetch() {
+                if (scenario.changed === "disk") stored += "\n外部写入";
+                if (scenario.changed === "editor") editorText += "\n未保存编辑";
+                if (scenario.changed === "active") active = { path: "另一篇笔记.md" };
+                if (scenario.truncatedStream) {
+                    return { ok: true, body: new ReadableStream({
+                        start(controller) {
+                            const chunk = { choices: [{ delta: { content: response } }] };
+                            controller.enqueue(new TextEncoder().encode("data: " + JSON.stringify(chunk) + "\n"));
+                            controller.close();
+                        },
+                    }) };
                 }
-
-                const chunks = [
-                    'data: {"choices":[{"delta":{"content":"生成"}}]}\n',
-                    'data: {"choices":[{"delta":{"content":"结果"}}]}\n\ndata: [DONE]\n',
-                ];
-                let index = 0;
-                return {
-                    ok: true,
-                    body: {
-                        getReader: () => ({
-                            async read() {
-                                const value = chunks[index++];
-                                return value
-                                    ? { value: new TextEncoder().encode(value), done: false }
-                                    : { done: true };
-                            },
-                        }),
-                    },
-                };
+                return { ok: true, json: async () => ({
+                    choices: [{ message: { content: response }, finish_reason: scenario.finishReason }],
+                }) };
             },
         });
-
-        await plugin.invoke(template ? "summarize-note" : "translate-selection");
-        assert.deepEqual(openedTemplates, template ? [`docs/prompts/文献总结-${template}.md`] : []);
-        const [preview] = findElements(plugin.body, (element) => element.tag === "textarea");
-        assert.equal(preview.value, "生成结果");
-        assert.deepEqual(writes, []);
-
-        if (selection) {
-            preview.value = "编辑后的结果";
-            const [insert] = findElements(plugin.body, (element) => element.textContent === "插入");
-            insert.onclick();
-            assert.deepEqual(writes, [selection + "编辑后的结果"]);
-        } else {
-            const [replace] = findElements(plugin.body, (element) => element.textContent === "替换");
-            replace.onclick();
-            assert.deepEqual(writes, ["生成结果"]);
-        }
-    }
+        await plugin.invoke("summarize-note");
+        assert.equal(writes, 0);
+        const [preview] = findElements(plugin.body, el => el.tag === "textarea");
+        assert.equal(preview.value, response);
+        assert.equal(preview.readOnly, true);
+        assert.deepEqual(findElements(plugin.body, el => el.tag === "button").map(el => el.textContent), ["放弃"]);
+        assert.deepEqual(notices, scenario.notice ? [scenario.notice] : []);
+    });
 });
 
 test("指令命令沿用已有登记和基线，分发保留项目正文并备份", async (t) => {
@@ -1341,9 +1384,9 @@ test("设置页直接展示两组设置，保存时清理旧 GitHub 凭据字段
         assert.equal(fields("技能目录").length, 0);
         assert.equal(fields("相对技能目录").length, 0);
         assert.equal(fields("GitHub 凭据环境变量名").length, 0);
-        const mode = fields("总结模式")[0];
-        mode.value = "multiple";
-        await mode.onchange();
+        const summaryPrompt = fields("总结提示词")[0];
+        summaryPrompt.value = "模板.md";
+        await summaryPrompt.onchange();
 
         assert.equal(saved.length, 1);
         assert.deepEqual({ ...saved[0].skillUserTargets }, { Claude: "~/.claude/skills" });
@@ -2968,13 +3011,11 @@ test("技能管理自动纳入当前 Obsidian 仓库技能，支持去重、分�
     await emptyVaultPlugin.closeWorkspace();
 });
 
-test("笔记 AI 处理覆盖请求取消、接口错误及生成期间切换或修改笔记", async () => {
+test("选区翻译覆盖请求取消、接口错误及生成期间切换或修改笔记", async () => {
     const tick = () => new Promise(resolve => setImmediate(resolve));
     const baseSettings = {
         endpoint: "https://example.org/v1/chat/completions",
         model: "my-model",
-        summaryMode: "single",
-        singleTemplate: "",
     };
     const secrets = fixtureModelSecrets(baseSettings.endpoint);
 
@@ -3031,7 +3072,7 @@ test("笔记 AI 处理覆盖请求取消、接口错误及生成期间切换或�
                 getActiveFile: () => ({ path: "笔记A.md" }),
                 activeEditor: {
                     editor: {
-                        getSelection: () => "",
+                        getSelection: () => "Selection",
                         getValue: () => "整篇正文",
                         replaceSelection() {},
                     },
@@ -3066,7 +3107,7 @@ test("笔记 AI 处理覆盖请求取消、接口错误及生成期间切换或�
                 };
             },
         });
-        const pending = plugin.invoke("summarize-note");
+        const pending = plugin.invoke("translate-selection");
         await tick();
         const [preview] = findElements(plugin.body, el => el.tag === "textarea");
         assert.equal(preview.value, "前半");
@@ -3131,7 +3172,7 @@ test("笔记 AI 处理覆盖请求取消、接口错误及生成期间切换或�
         const plugin = await loadPlugin({
             workspace: {
                 getActiveFile: () => ({ path: "笔记.md" }),
-                activeEditor: { editor: { getSelection: () => "", getValue: () => "正文", replaceSelection() {} } },
+                activeEditor: { editor: { getSelection: () => "Selection", getValue: () => "正文", replaceSelection() {} } },
             },
             vault: { async read() { return "正文"; } },
         }, {
@@ -3139,7 +3180,7 @@ test("笔记 AI 处理覆盖请求取消、接口错误及生成期间切换或�
             settings: baseSettings, secrets,
             fetch: item.fetch,
         });
-        await plugin.invoke("summarize-note");
+        await plugin.invoke("translate-selection");
         const [preview] = findElements(plugin.body, el => el.tag === "textarea");
         const [replace] = findElements(plugin.body, el => el.tag === "button" && el.textContent === "替换");
         const [insert] = findElements(plugin.body, el => el.tag === "button" && el.textContent === "插入");
@@ -3160,12 +3201,12 @@ test("笔记 AI 处理覆盖请求取消、接口错误及生成期间切换或�
         let currentFile = { path: "笔记A.md" };
         let currentText = "初始内容";
         const editorA = {
-            getSelection: () => "",
+            getSelection: () => "Selection",
             getValue: () => currentText,
             replaceSelection: value => writesA.push(value),
         };
         const editorB = {
-            getSelection: () => "",
+            getSelection: () => "Selection",
             getValue: () => "另一编辑器内容",
             replaceSelection: value => writesB.push(value),
         };
@@ -3193,7 +3234,7 @@ test("笔记 AI 处理覆盖请求取消、接口错误及生成期间切换或�
             },
         });
 
-        await plugin.invoke("summarize-note");
+        await plugin.invoke("translate-selection");
         const [preview] = findElements(plugin.body, el => el.tag === "textarea");
         assert.equal(preview.value, "摘要输出");
         findElements(plugin.body, el => el.tag === "button" && el.textContent === "替换")[0].onclick();

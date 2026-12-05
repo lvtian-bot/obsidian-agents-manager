@@ -32,17 +32,21 @@ function loadSettings(app, data, pluginDir) {
     const installed = config && (pluginDir ? path.resolve(root, pluginDir) : path.join(config, "plugins", "agents-manager"));
     const existing = config && (fs.existsSync(path.join(config, "nascence-sync")) ||
         fs.existsSync(path.join(installed, "sync", "legacy-settings")));
-    const hasRules = Object.keys(saved.templates || {}).length > 0;
+    const multiple = saved.summaryMode === "multiple" ||
+        (!saved.summaryMode && Object.keys(saved.templates || {}).length > 0);
+    const singleTemplate = multiple ? "" : saved.singleTemplate ?? saved.defaultTemplate ?? "";
+    delete saved.summaryMode;
+    delete saved.templates;
+    delete saved.typeProperty;
+    delete saved.defaultTemplate;
     return {
         endpoint: "", model: "",
         modelConnection: saved.endpoint || saved.model ? "custom" : "",
-        typeProperty: hasRules ? "content_type" : "", templates: {}, defaultTemplate: "",
-        singleTemplate: saved.defaultTemplate || "",
-        summaryMode: hasRules ? "multiple" : "single",
         userSource: "", workSource: "", codeSource: "",
         ...(existing ? legacySources : {}),
         targets: existing ? { ...harnessTargets } : {},
         ...saved,
+        singleTemplate,
         skillUserTargets: saved.skillUserTargets ? { ...saved.skillUserTargets } : { ...defaultSkillUserTargets },
         skillProjectTargets: saved.skillProjectTargets ? { ...saved.skillProjectTargets } : { ...defaultSkillProjectTargets },
     };
@@ -176,107 +180,8 @@ class ManagerSettings extends PluginSettingTab {
             input.onchange = () => saveFields(() => ({ [key]: getValue() }));
             return { input, getValue };
         }
-        function mapping(parent, key, title, nameLabel, pathLabel, addLabel, parse) {
-            const action = new Setting(parent).setName(title);
-            const list = parent.createDiv();
-            function add(name, value) {
-                let savedName = name;
-                let pending = Promise.resolve();
-                function saveRow(change, onSaved) {
-                    pending = pending.then(async () => {
-                        const saved = await save(change);
-                        onSaved(saved);
-                    });
-                    return pending;
-                }
-                const row = list.createDiv();
-                const controls = row.createDiv();
-                controls.style.cssText = "display:flex;flex-wrap:wrap;gap:0.5em;margin-block:0.5em";
-                function column(label, initial, flex) {
-                    const cell = controls.createEl("label");
-                    cell.style.cssText = `display:grid;gap:0.25em;min-width:0;flex:${flex} 1 8em`;
-                    cell.createEl("small", { text: label });
-                    return textInput(cell, label, initial);
-                }
-                controls.style.alignItems = "end";
-                const nameInput = column(nameLabel, name, 1);
-                const pathInput = column(pathLabel, value, 2);
-                if (parse === vaultPath) noteButton(controls, plugin, pathInput);
-                nameInput.onchange = pathInput.onchange = () => {
-                    if (remove.disabled) return;
-                    clearError(nameInput);
-                    clearError(pathInput);
-                    if (!savedName && (!nameInput.value.trim() || !pathInput.value.trim())) return;
-                    let nextName, nextPath;
-                    try {
-                        nextName = read(nameInput, row, required);
-                        nextPath = read(pathInput, row, value => parse(required(value)));
-                    } catch { return; }
-                    let duplicate = false;
-                    return saveRow(current => {
-                        if (nextName !== savedName && Object.hasOwn(current[key], nextName)) {
-                            duplicate = true;
-                            showError(nameInput, row, nameLabel + "不能重复。");
-                            return;
-                        }
-                        if (nextName === savedName && current[key][savedName] === nextPath) return;
-                        const entries = new Map(Object.entries(current[key]));
-                        if (savedName) entries.delete(savedName);
-                        entries.set(nextName, nextPath);
-                        return { ...current, [key]: Object.fromEntries(entries) };
-                    }, saved => {
-                        if (saved && !duplicate) savedName = nextName;
-                    });
-                };
-                const remove = controls.createEl("button", { text: "移除" });
-                remove.onclick = () => {
-                    remove.disabled = nameInput.disabled = pathInput.disabled = true;
-                    return saveRow(current => {
-                        if (!savedName) return;
-                        const remaining = { ...current[key] };
-                        delete remaining[savedName];
-                        return { ...current, [key]: remaining };
-                    }, saved => {
-                        if (saved) {
-                            clearError(nameInput);
-                            clearError(pathInput);
-                            row.remove();
-                        } else {
-                            remove.disabled = nameInput.disabled = pathInput.disabled = false;
-                        }
-                    });
-                };
-                return nameInput;
-            }
-            for (const [name, value] of Object.entries(plugin.settings[key])) add(name, value);
-            action.addButton(button => button.setButtonText(addLabel).onClick(() => add("", "").focus()));
-        }
-
         const summary = settingsSection(container, "AI 总结笔记");
-        const setting = new Setting(summary).setName("总结模式");
-        const mode = setting.controlEl.createEl("select", { attr: { "aria-label": "总结模式" } });
-        mode.createEl("option", { text: "单提示词模式" }).value = "single";
-        mode.createEl("option", { text: "多提示词模式" }).value = "multiple";
-        mode.value = plugin.settings.summaryMode;
-        const single = summary.createDiv();
-        const multiple = summary.createDiv();
-        field(single, "singleTemplate", "总结提示词", "留空使用内置提示词。模板可以用 {activeNote} 引用笔记。", vaultPath);
-        field(multiple, "typeProperty", "匹配属性", "", required);
-        mapping(multiple, "templates", "提示词匹配规则", "属性值", "提示词笔记", "添加规则", vaultPath);
-        field(multiple, "defaultTemplate", "未匹配时使用的提示词", "留空使用内置提示词。", vaultPath);
-        function showMode() {
-            single.hidden = mode.value !== "single";
-            multiple.hidden = !single.hidden;
-        }
-        mode.onchange = async () => {
-            const summaryMode = mode.value;
-            showMode();
-            if (!await saveFields(() => ({ summaryMode })) && mode.value === summaryMode) {
-                mode.value = plugin.settings.summaryMode;
-                showMode();
-            }
-        };
-        showMode();
+        field(summary, "singleTemplate", "总结提示词", "留空使用内置提示词。模板可以用 {activeNote} 引用笔记。", vaultPath);
         const model = settingsSection(container, "模型设置");
         const modelSetting = new Setting(model).setName("模型");
         const connection = modelSetting.controlEl.createEl("select", { attr: { "aria-label": "模型" } });

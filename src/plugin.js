@@ -1,6 +1,6 @@
 const { Notice, Plugin, Modal } = require("obsidian");
 const { loadSettings, ManagerSettings } = require("./settings");
-const { editWithAI } = require("./notes");
+const { summarizeNote, translateSelection } = require("./notes");
 const {
     WORKSPACE_VIEW_TYPE, WORKSPACE_VIEW_TITLE, WORKSPACE_VIEW_ICON, ManagerWorkspaceView,
 } = require("./workspace");
@@ -9,16 +9,17 @@ module.exports = class AgentsManager extends Plugin {
     async onload() {
         this.settings = loadSettings(this.app, await this.loadData(), this.manifest?.dir);
         this.modals = new Set();
+        this.summaryRequests = new Map();
         this.registerView(WORKSPACE_VIEW_TYPE, leaf => new ManagerWorkspaceView(leaf, this));
         this.addRibbonIcon(WORKSPACE_VIEW_ICON, WORKSPACE_VIEW_TITLE, () => this.run(() => this.openWorkspace()));
         this.addSettingTab(new ManagerSettings(this));
         this.addCommand({
             id: "summarize-note", name: "AI 总结笔记",
-            callback: () => this.run(() => editWithAI(this, "summary")),
+            callback: () => this.run(() => summarizeNote(this)),
         });
         this.addCommand({
             id: "translate-selection", name: "AI 翻译为中文",
-            callback: () => this.run(() => editWithAI(this, "translation")),
+            callback: () => this.run(() => translateSelection(this)),
         });
         this.addCommand({
             id: "sync-instructions", name: "分发与回收指令",
@@ -82,6 +83,8 @@ module.exports = class AgentsManager extends Plugin {
 
     onunload() {
         this.skillUpdateChecks?.dispose();
+        for (const controller of this.summaryRequests.values()) controller.abort();
+        this.summaryRequests.clear();
         for (const modal of [...this.modals].reverse()) modal.close();
     }
 };
