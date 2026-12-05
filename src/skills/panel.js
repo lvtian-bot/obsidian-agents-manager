@@ -24,6 +24,7 @@ const {
     distributeAllSkills,
 } = require("./links");
 const { parseGitHubUrl, createUpdateChecks, updateGitHubSkill, importGitHubSkill } = require("./github");
+const { parseClawHubUrl, createClawHubUpdateChecks, importClawHubSkill, updateClawHubSkill, versionLabel } = require("./clawhub");
 
 const TAB_BASE_STYLE =
     "flex:1 1 auto;padding:8px 10px;border-radius:6px;cursor:pointer;font-size:var(--am-font-control);box-shadow:none;" +
@@ -38,10 +39,16 @@ const SKILL_CELL_STYLE =
 const SKILL_ACTION_STYLE =
     "font-size:var(--am-font-control);padding:3px 7px;min-height:28px;height:auto;white-space:nowrap;";
 const SKILL_NAME_MIN_WIDTH = 188;
-const SKILL_TYPE_WIDTH = "calc(16px + var(--font-ui-small, 13px) * 5.75)";
+const SKILL_TYPE_WIDTH = "calc(16px + var(--font-ui-small, 13px) * 6.75)";
 const SKILL_ACTION_WIDTH = 48;
 const SKILL_HARNESS_WIDTH = 76;
 const TRUNCATE_STYLE = "min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+const UPSTREAMS = {
+    github: { name: "GitHub", linkLabel: "GitHub 上游地址", example: "https://github.com/owner/repo/tree/ref/path",
+        importSkill: importGitHubSkill, updateSkill: updateGitHubSkill },
+    clawhub: { name: "ClawHub", linkLabel: "ClawHub 技能链接", example: "https://clawhub.ai/owner/skills/slug",
+        importSkill: importClawHubSkill, updateSkill: updateClawHubSkill },
+};
 
 function el(tag, cssText, textContent) {
     const node = document.createElement(tag);
@@ -58,7 +65,14 @@ function mountSkills(plugin, host) {
     let stateRoot = null;
     let history = null;
     let scopes = [];
-    const checks = plugin.skillUpdateChecks ??= createUpdateChecks(plugin.app);
+    const checks = plugin.skillUpdateChecks ??= {
+        github: createUpdateChecks(plugin.app),
+        clawhub: createClawHubUpdateChecks(plugin.app),
+        dispose() {
+            this.github.dispose();
+            this.clawhub.dispose();
+        },
+    };
     const updateRows = [];
     const checkUpdateButtons = [];
     let manualCheckRunning = false;
@@ -171,7 +185,8 @@ function mountSkills(plugin, host) {
         const select = el("select", "font-size:var(--font-ui-small,13px);max-width:100%;padding-inline:.45em 1.6em;");
         select.className = "dropdown";
         select.setAttribute("aria-label", label);
-        for (const [kind, name] of [["self", "自建"], ["github", "GitHub"]]) {
+        const types = [["self", "自建"], ...Object.entries(UPSTREAMS).map(([kind, source]) => [kind, source.name])];
+        for (const [kind, name] of types) {
             const option = el("option", null, name);
             option.value = kind;
             select.appendChild(option);
@@ -183,7 +198,9 @@ function mountSkills(plugin, host) {
     function openCreateMenu(button, scope) {
         const menu = new Menu();
         menu.addItem(item => item.setTitle("自建").onClick(() => openEditSkillModal(null, scope)));
-        menu.addItem(item => item.setTitle("GitHub").onClick(() => openGitHubLinkModal(null, scope)));
+        for (const [kind, source] of Object.entries(UPSTREAMS)) {
+            menu.addItem(item => item.setTitle(source.name).onClick(() => openSourceLinkModal(kind, null, scope)));
+        }
         const bounds = button.getBoundingClientRect();
         menu.showAtPosition({ x: bounds.left, y: bounds.bottom }, button.ownerDocument);
     }
@@ -307,20 +324,21 @@ function mountSkills(plugin, host) {
         modal.footer.appendChild(saveBtn);
     }
 
-    function openGitHubLinkModal(skill, creationScope) {
-        const title = !skill ? "新建技能" : skill.source.kind === "github" ? "修改链接" : "GitHub 上游地址";
+    function openSourceLinkModal(kind, skill, creationScope) {
+        const upstream = UPSTREAMS[kind];
+        const sameSource = skill?.source.kind === kind ? skill.source : null;
+        const title = !skill ? "新建技能" : sameSource ? "修改链接" : upstream.linkLabel;
         const modal = createModal({ title, width: 620, widthVw: 92, maxHeight: 80 });
         modal.body.style.cssText = "padding:16px 18px;overflow:auto;display:flex;flex-direction:column;gap:12px;";
         const destination = skill ? null : scopeField(modal.body, creationScope);
         const urlLabel = el("label", "display:flex;flex-direction:column;gap:4px;font-size:13px;");
-        urlLabel.appendChild(el("span", "font-weight:600;", "GitHub 上游地址"));
+        urlLabel.appendChild(el("span", "font-weight:600;", upstream.linkLabel));
         const urlInput = el("input",
             "padding:6px 10px;border:1px solid var(--background-modifier-border);border-radius:6px;font-size:13px;");
         urlInput.type = "text";
-        urlInput.setAttribute("aria-label", "GitHub 上游地址");
-        urlInput.placeholder = "https://github.com/owner/repo/tree/ref/path" +
-            (skill ? "（也可直接粘贴「地址 @ commit」）" : "");
-        urlInput.value = skill?.source.url || "";
+        urlInput.setAttribute("aria-label", upstream.linkLabel);
+        urlInput.placeholder = upstream.example + (skill && kind === "github" ? "（也可直接粘贴「地址 @ commit」）" : "");
+        urlInput.value = sameSource?.url || "";
         urlLabel.appendChild(urlInput);
 
         const commitLabel = el("label", "display:flex;flex-direction:column;gap:4px;font-size:13px;");
@@ -330,12 +348,12 @@ function mountSkills(plugin, host) {
         commitInput.type = "text";
         commitInput.setAttribute("aria-label", "已复制 Commit SHA");
         commitInput.placeholder = "留空则点击检查更新时视为基线未知";
-        commitInput.value = skill?.source.commit || "";
+        commitInput.value = sameSource?.commit || "";
         commitLabel.appendChild(commitInput);
 
         const errorEl = el("div", "color:var(--text-error);font-size:12px;");
         modal.body.appendChild(urlLabel);
-        if (skill) modal.body.appendChild(commitLabel);
+        if (skill && kind === "github") modal.body.appendChild(commitLabel);
         modal.body.appendChild(errorEl);
 
         const cancelBtn = el("button", null, "取消");
@@ -347,20 +365,26 @@ function mountSkills(plugin, host) {
             saveBtn.disabled = cancelBtn.disabled = true;
             try {
                 await exclusive(async () => {
-                    const commit = skill && urlInput.value.trim() !== skill.source.url &&
-                        commitInput.value === skill.source.commit ? "" : commitInput.value;
-                    const parsed = parseSourceInput(urlInput.value, commit);
-                    parseGitHubUrl(parsed.url);
+                    let source;
+                    if (kind === "github") {
+                        const commit = sameSource && urlInput.value.trim() !== sameSource.url &&
+                            commitInput.value === sameSource.commit ? "" : commitInput.value;
+                        const parsed = parseSourceInput(urlInput.value, commit);
+                        parseGitHubUrl(parsed.url);
+                        source = { url: parsed.url, commit: parsed.commit };
+                    } else {
+                        const { url } = parseClawHubUrl(urlInput.value);
+                        source = { url, version: sameSource?.url === url ? sameSource.version : "" };
+                    }
                     if (!skill) {
                         const scope = destination();
-                        await importGitHubSkill(history, stateRoot, scope, parsed.url, checks);
+                        await upstream.importSkill(history, stateRoot, scope, source.url, checks[kind]);
                         activeScopeKey = scope.key;
                         return;
                     }
                     const change = skillSourceChange(stateRoot, skill.sourceKey, {
-                        kind: "github",
-                        url: parsed.url,
-                        commit: parsed.commit,
+                        kind,
+                        ...source,
                         updatedAt: new Date().toISOString(),
                     });
                     replaceText(change.sourcesPath, change.afterSourcesText);
@@ -381,8 +405,8 @@ function mountSkills(plugin, host) {
         const next = select.value;
         select.value = skill.source.kind;
         if (next === skill.source.kind) return;
-        if (next === "github") {
-            openGitHubLinkModal(skill);
+        if (Object.hasOwn(UPSTREAMS, next)) {
+            openSourceLinkModal(next, skill);
             return;
         }
         try {
@@ -531,15 +555,15 @@ function mountSkills(plugin, host) {
         modal.footer.appendChild(saveBtn);
     }
 
-    function formatCheckStatus(cached) {
+    function formatCheckStatus(cached, kind) {
         if (!cached) return "";
         if (cached.error) return "检查失败：" + cached.error;
-        if (cached.status === "up-to-date") return "已是最新（" + cached.latestCommit.slice(0, 7) + "）";
+        const label = kind === "github" ? cached.latestRevision.slice(0, 7) : versionLabel(cached.latestRevision);
+        if (cached.status === "up-to-date") return "已是最新（" + label + "）";
         if (cached.status === "update-available") {
-            return "发现新版本：" + cached.latestCommit.slice(0, 7) +
-                (cached.commitMessage ? " — " + cached.commitMessage : "");
+            return "发现新版本：" + label + (cached.commitMessage ? " — " + cached.commitMessage : "");
         }
-        return "基线未知，最新提交：" + cached.latestCommit.slice(0, 7);
+        return (kind === "github" ? "基线未知，最新提交：" : "最新版本：") + label;
     }
 
     function renderHarnessSummary(parent, scope) {
@@ -742,8 +766,9 @@ function mountSkills(plugin, host) {
         }
         row.appendChild(info);
 
-        const isGitHub = skill.source.kind === "github";
-        if (isGitHub) renderGitHubUpdate(infoLine, descriptionLine, skill);
+        const kind = skill.source.kind;
+        const upstream = UPSTREAMS[kind];
+        if (upstream) renderUpstreamUpdate(infoLine, descriptionLine, skill, upstream);
 
         const typeCell = el("td", SKILL_CELL_STYLE);
         const typeSelect = skillTypeSelect("类型", skill.source.kind);
@@ -756,10 +781,10 @@ function mountSkills(plugin, host) {
         const editBtn = el("button", SKILL_ACTION_STYLE +
             "display:inline-flex;align-items:center;justify-content:center;width:28px;padding:0;--icon-size:14px;");
         editBtn.type = "button";
-        editBtn.title = isGitHub ? "修改链接" : "编辑";
+        editBtn.title = upstream ? "修改链接" : "编辑";
         editBtn.setAttribute("aria-label", editBtn.title);
         setIcon(editBtn, "pencil");
-        editBtn.onclick = () => isGitHub ? openGitHubLinkModal(skill) : openEditSkillModal(skill);
+        editBtn.onclick = () => upstream ? openSourceLinkModal(kind, skill) : openEditSkillModal(skill);
         actionCell.appendChild(editBtn);
         row.appendChild(actionCell);
 
@@ -812,31 +837,34 @@ function mountSkills(plugin, host) {
         parent.appendChild(row);
     }
 
-    function renderGitHubUpdate(infoLine, descriptionLine, skill) {
+    function renderUpstreamUpdate(infoLine, descriptionLine, skill, upstream) {
+        const kind = skill.source.kind;
+        const checker = checks[kind];
         const updateBtn = el("button", SKILL_ACTION_STYLE + "flex-shrink:0;", "更新");
         updateBtn.type = "button";
         updateBtn.className = "mod-cta";
         const updateInfo = el("span", TRUNCATE_STYLE + "max-width:55%;flex-shrink:0;");
         descriptionLine.appendChild(updateInfo);
 
+        const canUpdate = result => result?.status === "update-available" || result?.status === "unknown-baseline";
         const updateStatus = () => {
-            const result = checks.status(skill.source);
-            const available = result?.status === "update-available";
+            const result = checker.status(skill.source);
+            const available = canUpdate(result);
             if (available && !updateBtn.parentElement) infoLine.appendChild(updateBtn);
             if (!available && updateBtn.parentElement) updateBtn.remove();
-            updateInfo.textContent = updateInfo.title = formatCheckStatus(result);
+            updateInfo.textContent = updateInfo.title = formatCheckStatus(result, kind);
             updateInfo.hidden = !updateInfo.textContent;
             updateInfo.style.color = available ? "var(--text-accent)" : "var(--text-muted)";
         };
         updateBtn.onclick = async () => {
-            if (updateBtn.disabled || checks.status(skill.source)?.status !== "update-available") {
+            if (updateBtn.disabled || !canUpdate(checker.status(skill.source))) {
                 updateStatus();
                 return;
             }
             updateBtn.disabled = true;
             try {
-                const res = await exclusive(() => updateGitHubSkill(history, stateRoot, skill, checks));
-                if (res) new Notice("已更新 " + skill.name + "（" + res.latestCommit.slice(0, 7) + "）");
+                const res = await exclusive(() => upstream.updateSkill(history, stateRoot, skill, checker));
+                if (res) new Notice("已更新 " + skill.name + "（" + res.label + "）");
                 await safeRefresh();
             } catch (error) {
                 await showMessage("更新失败", error.message || String(error));
@@ -953,7 +981,7 @@ function mountSkills(plugin, host) {
             createBtn.onclick = () => openCreateMenu(createBtn, scope);
             const checkBtn = el("button", "flex-shrink:0;font-size:var(--am-font-control);", "检查更新");
             checkBtn.type = "button";
-            checkBtn.title = "检查所有仓库的 GitHub 技能";
+            checkBtn.title = "检查所有仓库的 GitHub 和 ClawHub 技能";
             checkBtn.onclick = runManualUpdateCheck;
             checkUpdateButtons.push(checkBtn);
             const scopeActions = el("div", "display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-left:auto;max-width:100%;");
@@ -1016,8 +1044,8 @@ function mountSkills(plugin, host) {
     listActions.appendChild(refreshButton);
 
     function refreshUpdateButtons() {
-        const hasGitHub = scopes.some(scope => scope.skills.some(skill => skill.source.kind === "github"));
-        const disabled = !stateRoot || !hasGitHub || manualCheckRunning;
+        const hasUpstream = scopes.some(scope => scope.skills.some(skill => Object.hasOwn(UPSTREAMS, skill.source.kind)));
+        const disabled = !stateRoot || !hasUpstream || manualCheckRunning;
         const label = manualCheckRunning ? "检查中" : "检查更新";
         for (const button of checkUpdateButtons) {
             button.disabled = disabled;
@@ -1044,13 +1072,15 @@ function mountSkills(plugin, host) {
     };
 
     async function checkUpdates(force) {
-        const sources = scopes.flatMap(scope => scope.skills.map(skill => skill.source)).filter(source => source.kind === "github");
-        const urls = new Set(sources.map(source => source.url));
-        for (const url of urls) {
+        const sources = scopes.flatMap(scope => scope.skills.map(skill => skill.source))
+            .filter(source => Object.hasOwn(UPSTREAMS, source.kind));
+        const uniqueSources = new Map(sources.map(source => [source.kind + ":" + source.url, source]));
+        for (const source of uniqueSources.values()) {
             if (closed) return;
-            if (!force && checks.status({ url })?.latestCommit) continue;
+            const checker = checks[source.kind];
+            if (!force && checker.status(source)?.latestRevision) continue;
             try {
-                await checks.fetchLatest(url);
+                await checker.fetchLatest(source.url);
             } catch {
                 // 查询错误由对应技能行展示，其余来源继续检查。
             }
@@ -1058,7 +1088,7 @@ function mountSkills(plugin, host) {
             for (const update of updateRows) update();
         }
         if (force && !closed) {
-            const results = sources.map(source => checks.status(source));
+            const results = sources.map(source => checks[source.kind].status(source));
             const updates = results.filter(result => result?.status === "update-available").length;
             const failed = results.filter(result => result?.error).length;
             const latest = results.length - updates - failed;

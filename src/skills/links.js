@@ -383,6 +383,10 @@ function restoreSkillChanges(op, touchedPaths) {
     writeSkillChanges(op.skillDir, current, restored, { keepDirectories: op.beforeEmptyDirs });
 }
 
+function isUpstreamUpdate(op) {
+    return op.type === "github-update" || op.type === "clawhub-update";
+}
+
 function createSkillsHistory(stateRoot) {
     const lastPath = path.join(stateRoot, "skills-last-operation.json");
     const pendingPath = path.join(stateRoot, "skills-pending-operation.json");
@@ -444,7 +448,7 @@ function createSkillsHistory(stateRoot) {
             }
             return;
         }
-        if (op.type === "github-update" && op.preserveLocalFiles) {
+        if (isUpstreamUpdate(op) && op.preserveLocalFiles) {
             const emptyDirs = [];
             const current = snapshotDirectoryFiles(op.skillDir, emptyDirs);
             if (current.length !== op.beforeFiles.length ||
@@ -582,7 +586,7 @@ function createSkillsHistory(stateRoot) {
             }
             return;
         }
-        if (op.type === "github-update" && op.preserveLocalFiles) {
+        if (isUpstreamUpdate(op) && op.preserveLocalFiles) {
             const currentSources = readText(op.sourcesPath);
             let restoredSources = op.beforeSourcesText;
             if (op.sourceKey && currentSources !== op.beforeSourcesText && currentSources !== op.afterSourcesText) {
@@ -644,7 +648,7 @@ function createSkillsHistory(stateRoot) {
                 }
             }
             return changed;
-        } else if (op.type === "github-update" || op.type === "create-skill") {
+        } else if (isUpstreamUpdate(op) || op.type === "create-skill") {
             const normalizeFiles = list => list.map(file => ({
                 rel: file.rel,
                 base64: file.base64,
@@ -730,7 +734,7 @@ function createSkillsHistory(stateRoot) {
             }
             return;
         }
-        if (op.type === "github-update" || op.type === "create-skill") {
+        if (isUpstreamUpdate(op) || op.type === "create-skill") {
             assertNoSymlinksForSnapshot(op.skillDir);
         }
     }
@@ -770,6 +774,7 @@ function createSkillsHistory(stateRoot) {
 }
 
 async function createSkill(history, skill, files, sources = {}) {
+    validateSkillLayout(skill.dir, files, []);
     await history.apply({
         type: "create-skill",
         label: "新建技能：" + skill.name,
